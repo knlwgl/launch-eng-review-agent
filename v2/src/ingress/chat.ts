@@ -188,7 +188,11 @@ export function parseChatCommand(config: Pick<Config, 'github'>, text: string): 
   return { command, allowed, refused };
 }
 
-export interface IntakeContext { config: Config; store: Store; log: Logger }
+export interface IntakeContext {
+  config: Config; store: Store; log: Logger;
+  /** The reserved lane of a PR (config `workers.lanes`), or null. Absent: no PR requested in Chat gets a lane. */
+  lane?: (repo: string, number: number) => Promise<string | null>;
+}
 
 /** Records the request and queues the acknowledgement. Nothing here waits on GitHub; that is why pickup is fast. */
 export function handleChatMessage(ctx: IntakeContext, msg: ChatMessage): 'recorded' | 'ignored' | 'duplicate' | 'refused' {
@@ -228,7 +232,8 @@ export async function resolvePendingChatRequests(ctx: IntakeContext, pull: (repo
       const meta = await pull(req.repo, req.number);
       if (meta.state !== 'open' || meta.merged) { refuse(meta.merged ? 'the PR is already merged; nothing to review.' : 'the PR is closed; nothing to review.'); continue; }
       if (meta.authorType === 'Bot') { refuse('bot-authored PRs are not reviewed.'); continue; }
-      const { job, created } = store.enqueue({ repo: req.repo, number: req.number, headSha: meta.headSha, baseSha: meta.baseSha, baseRef: meta.baseRef, trigger: 'comment', requestedBy: req.senderEmail ?? req.sender, receivedAt: new Date().toISOString() }, 10);
+      const lane = ctx.lane && !store.hasJob(req.repo, req.number, meta.headSha) ? await ctx.lane(req.repo, req.number) : null;
+      const { job, created } = store.enqueue({ repo: req.repo, number: req.number, headSha: meta.headSha, baseSha: meta.baseSha, baseRef: meta.baseRef, trigger: 'comment', lane, requestedBy: req.senderEmail ?? req.sender, receivedAt: new Date().toISOString() }, 10);
       if (!created && job.status === 'published') {
         if (req.command === 're-review') {
           // A fresh review of a commit Falcon already reviewed: the rules may have changed since, or the first review was wrong.

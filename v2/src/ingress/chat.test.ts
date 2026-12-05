@@ -200,3 +200,15 @@ test('keyless key: created once, owner-only, and only the public half is returne
   const [h, p, sig] = signedNote({ audience: '//a', service_account: 's', issuer: 'https://i', subject: 'x', key_id: key.kid, signing_key_file: file }).split('.') as [string, string, string];
   assert.ok(verify('RSA-SHA256', Buffer.from(`${h}.${p}`), { key, format: 'jwk' }, Buffer.from(sig, 'base64url')), 'the printed public key verifies a note from the file');
 });
+
+test('a PR requested in Chat gets its reserved lane, worked out once per commit', async () => {
+  const store = new Store(':memory:');
+  let asked = 0;
+  const ctx = { config, store, log, lane: async () => { asked++; return 'orbit'; } };
+  handleChatMessage(ctx, msg());
+  await resolvePendingChatRequests(ctx, async () => meta(), 1000);
+  handleChatMessage(ctx, msg({ name: `${SPACE}/messages/m2` }));
+  await resolvePendingChatRequests(ctx, async () => meta(), 2000);
+  assert.equal(asked, 1, 'the second request finds the job and does not list the files again');
+  assert.equal(store.claim('w', 60, { perRepo: 1, global: 1 })?.lane, 'orbit');
+});

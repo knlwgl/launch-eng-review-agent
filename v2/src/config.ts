@@ -3,6 +3,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import YAML from 'yaml';
+import { minimatch } from './policy/glob.ts';
 
 /** Runtime configuration. Secrets come from the environment, never from this file. */
 export const ConfigSchema = z.object({
@@ -53,6 +54,15 @@ export const ConfigSchema = z.object({
     isolation: z.enum(['process', 'inline']).default('process'),
     /** Publication retries before a finished review is parked for `falcon replay`. */
     maxPublicationAttempts: z.number().int().min(1).default(12),
+    /**
+     * Reserved review slots, added on top of `concurrency`. A lane's slots run only PRs that change a path matching
+     * one of its globs. Those PRs also wait for the shared slots like any other PR; no other PR ever takes a lane's slot.
+     */
+    lanes: z.array(z.object({
+      name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,30}$/),
+      paths: z.array(z.string().min(1)).min(1),
+      slots: z.number().int().min(1),
+    })).refine((lanes) => new Set(lanes.map((l) => l.name)).size === lanes.length, 'lane names must be unique').default([]),
   }).prefault({}),
   /** Full pipeline, nothing posted to GitHub. Use it to stage a new host or policy against real PRs. */
   dryRun: z.boolean().default(false),
@@ -107,6 +117,11 @@ export type Config = z.infer<typeof ConfigSchema>;
 export function isAllowedRepo(config: Pick<Config, 'github'>, repo: string): boolean {
   const wanted = repo.toLowerCase();
   return config.github.repos.some((r) => r.toLowerCase() === wanted);
+}
+
+/** The lane of a PR: the first lane with a glob that matches any changed path, or null. */
+export function laneFor(config: Pick<Config, 'workers'>, paths: string[]): string | null {
+  return config.workers.lanes.find((lane) => paths.some((path) => lane.paths.some((glob) => minimatch(path, glob))))?.name ?? null;
 }
 
 export function loadConfig(path = process.env['FALCON_CONFIG'] ?? 'falcon.yaml'): Config {

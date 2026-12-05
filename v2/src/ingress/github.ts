@@ -18,7 +18,8 @@ const throttle = {
   },
 };
 const ThrottledOctokit = Octokit.plugin(throttling).defaults({ throttle });
-import { isAllowedRepo, type Config } from '../config.ts';
+import { isAllowedRepo, laneFor, type Config } from '../config.ts';
+import { OctokitGitHub } from '../publisher/github.ts';
 import type { Store } from '../queue/store.ts';
 import type { ReviewRequest } from '../types.ts';
 import type { Logger } from '../log.ts';
@@ -84,10 +85,24 @@ export function parsePullUrl(url: string): { repo: string; number: number } {
 }
 
 /**
+ * The reserved lane of a PR, from the paths it changes. Null with no lanes configured, with no match, and when
+ * GitHub cannot list the files: the PR then waits for a shared slot, which is slower but never wrong.
+ */
+export async function pullLane(config: Pick<Config, 'workers'>, github: Pick<OctokitGitHub, 'changedPaths'>, repo: string, number: number, log: Logger): Promise<string | null> {
+  if (!config.workers.lanes.length) return null;
+  try {
+    return laneFor(config, (await github.changedPaths(repo, number)) ?? []);
+  } catch (error) {
+    log.warn({ err: error, repo, number }, 'could not list the changed files; the PR gets no reserved lane');
+    return null;
+  }
+}
+
+/**
  * Polling ingress: works behind NAT with no inbound URL, which is the fleet-Mac default. Webhooks are an
  * optional accelerator; both feed the same queue, so running both is harmless.
  */
-export async function pollRepository(auth: GitHubAuth, store: Store, repo: string, log: Logger, config?: Pick<Config, 'github'>): Promise<number> {
+export async function pollRepository(auth: GitHubAuth, store: Store, repo: string, log: Logger, config?: Pick<Config, 'github' | 'workers'>): Promise<number> {
   if (config && !isAllowedRepo(config, repo)) { log.warn({ repo }, 'refusing to poll a repository outside the allowlist'); return 0; }
   const octokit = await auth.octokitFor(repo);
   const [owner, name] = repo.split('/') as [string, string];
@@ -103,12 +118,14 @@ export async function pollRepository(auth: GitHubAuth, store: Store, repo: strin
     if (p.updated_at <= since) continue;
     if (p.updated_at > newest) newest = p.updated_at;
     if (p.draft || p.user?.type === 'Bot') continue;
+    // Listing the files costs a request, so the lane is worked out once per commit: only for a commit with no job yet.
+    const lane = config && !store.hasJob(repo, p.number, p.head.sha) ? await pullLane(config, new OctokitGitHub(octokit, null), repo, p.number, log) : null;
     const request: ReviewRequest = {
-      repo, number: p.number, headSha: p.head.sha, baseSha: p.base.sha, baseRef: p.base.ref, trigger: 'poll',
+      repo, number: p.number, headSha: p.head.sha, baseSha: p.base.sha, baseRef: p.base.ref, trigger: 'poll', lane,
       installationId: (await auth.installationIdFor(repo)) ?? undefined, receivedAt: new Date().toISOString(),
     };
     const { created } = store.enqueue(request);
-    if (created) { queued++; log.info({ repo, number: p.number, head: p.head.sha }, 'queued from poll'); }
+    if (created) { queued++; log.info({ repo, number: p.number, head: p.head.sha, lane }, 'queued from poll'); }
   }
   store.setCursor(cursorKey, newest);
   return queued;

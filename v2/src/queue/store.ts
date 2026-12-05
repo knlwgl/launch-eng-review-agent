@@ -11,7 +11,7 @@ pragma foreign_keys = ON;
 create table if not exists jobs(
   id text primary key, repo text not null, number integer not null, head_sha text not null, base_sha text not null,
   base_ref text not null, status text not null, priority integer not null default 0, attempts integer not null default 0,
-  trigger text not null, requested_by text, installation_id integer, lease_owner text, lease_until real,
+  trigger text not null, requested_by text, installation_id integer, lane text, lease_owner text, lease_until real,
   ready_after real not null default 0, created_at text not null, updated_at text not null, result_json text, error text,
   unique(repo, number, head_sha));
 create index if not exists jobs_claim on jobs(status, ready_after, priority, created_at);
@@ -67,7 +67,8 @@ export function uuid5(key: string): string {
 }
 type SQLInput = string | number | bigint | null | Uint8Array;
 
-export interface ClaimLimits { perRepo: number; global: number }
+/** `global` and `perRepo` cap the shared slots. Each lane adds `slots` of its own, for jobs of that lane only. */
+export interface ClaimLimits { perRepo: number; global: number; lanes?: Array<{ name: string; slots: number }> }
 
 export class Store {
   readonly db: DatabaseSync;
@@ -78,6 +79,8 @@ export class Store {
     // The daemon and every review child write this file. Wait for the other writer instead of failing with "database is locked".
     this.db.exec('pragma busy_timeout = 15000');
     this.db.exec(SCHEMA);
+    // A database made before lanes has no such column. Every process that opens the file tries, so a lost race is fine.
+    try { this.db.exec('alter table jobs add column lane text'); } catch (error) { if (!/duplicate column/i.test(String(error))) throw error; }
   }
 
   close(): void { this.db.close(); }
@@ -93,12 +96,12 @@ export class Store {
     const job: Job = {
       id: randomUUID(), repo: request.repo, number: request.number, headSha: request.headSha, baseSha: request.baseSha,
       baseRef: request.baseRef, status: 'queued', priority, attempts: 0, trigger: request.trigger,
-      requestedBy: request.requestedBy ?? null, installationId: request.installationId ?? null,
+      requestedBy: request.requestedBy ?? null, installationId: request.installationId ?? null, lane: request.lane ?? null,
       leaseOwner: null, leaseUntil: null, readyAfter: 0, createdAt: now(), updatedAt: now(), resultJson: null, error: null,
     };
-    this.db.prepare(`insert into jobs(id,repo,number,head_sha,base_sha,base_ref,status,priority,attempts,trigger,requested_by,installation_id,ready_after,created_at,updated_at)
-      values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(job.id, job.repo, job.number, job.headSha, job.baseSha, job.baseRef, job.status, job.priority,
-      job.attempts, job.trigger, job.requestedBy, job.installationId, job.readyAfter, job.createdAt, job.updatedAt);
+    this.db.prepare(`insert into jobs(id,repo,number,head_sha,base_sha,base_ref,status,priority,attempts,trigger,requested_by,installation_id,lane,ready_after,created_at,updated_at)
+      values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(job.id, job.repo, job.number, job.headSha, job.baseSha, job.baseRef, job.status, job.priority,
+      job.attempts, job.trigger, job.requestedBy, job.installationId, job.lane, job.readyAfter, job.createdAt, job.updatedAt);
     // Older heads of the same PR that have not been published are obsolete.
     this.db.prepare(`update jobs set status='cancelled', updated_at=?, error='superseded by newer head' where repo=? and number=? and head_sha<>? and status in ('queued','waiting_ci')`)
       .run(now(), job.repo, job.number, job.headSha);
@@ -106,21 +109,43 @@ export class Store {
     return { job, created: true };
   }
 
+  /** True when a job exists for this PR at this commit, in any state. */
+  hasJob(repo: string, number: number, headSha: string): boolean {
+    return this.db.prepare('select 1 from jobs where repo=? and number=? and head_sha=?').get(repo, number, headSha) !== undefined;
+  }
+
   /**
    * Lease the next runnable job for a worker. Leases expire, so a crashed worker's job becomes claimable again
    * without any operator action. Per-repo and global caps keep one busy repository from starving others.
+   * A lane's job takes a free slot of its lane first; with none free it waits for a shared slot like any other job.
    */
   claim(owner: string, leaseSeconds: number, limits: ClaimLimits, nowSec = Date.now() / 1000): Job | null {
     const tx = this.db.prepare('begin immediate');
     tx.run();
     try {
-      const leased = this.db.prepare(`select repo, count(*) as n from jobs where status='leased' and lease_until>? group by repo`).all(nowSec) as Array<{ repo: string; n: number }>;
-      const total = leased.reduce((s, r) => s + r.n, 0);
-      if (total >= limits.global) { this.db.exec('commit'); return null; }
-      const busy = new Set(leased.filter((r) => r.n >= limits.perRepo).map((r) => r.repo));
-      const candidates = this.db.prepare(`select * from jobs where (status in ('queued','waiting_ci') or (status='leased' and lease_until<=?)) and ready_after<=?
-        order by priority desc, created_at asc limit 50`).all(nowSec, nowSec) as unknown as Row[];
-      const row = candidates.find((c) => !busy.has(c.repo));
+      const lanes = limits.lanes ?? [];
+      const leased = this.db.prepare(`select repo, lane from jobs where status='leased' and lease_until>? order by created_at, id`).all(nowSec) as Array<{ repo: string; lane: string | null }>;
+      // The first `slots` running jobs of a lane sit in its own slots. Any more, and every other job, are in the
+      // shared slots. Counted afresh each time, so a lane slot that frees up takes over a lane job from the shared ones.
+      const inLane = new Map<string, number>();
+      const sharedByRepo = new Map<string, number>();
+      let shared = 0;
+      for (const j of leased) {
+        const used = inLane.get(j.lane ?? '') ?? 0;
+        if (j.lane !== null && used < (lanes.find((l) => l.name === j.lane)?.slots ?? 0)) inLane.set(j.lane, used + 1);
+        else { shared++; sharedByRepo.set(j.repo, (sharedByRepo.get(j.repo) ?? 0) + 1); }
+      }
+      const runnable = `(status in ('queued','waiting_ci') or (status='leased' and lease_until<=?)) and ready_after<=?`;
+      let row: Row | undefined;
+      for (const lane of lanes) {
+        if ((inLane.get(lane.name) ?? 0) >= lane.slots) continue;
+        row = this.db.prepare(`select * from jobs where ${runnable} and lane=? order by priority desc, created_at asc limit 1`).get(nowSec, nowSec, lane.name) as unknown as Row | undefined;
+        if (row) break;
+      }
+      if (!row && shared < limits.global) {
+        const candidates = this.db.prepare(`select * from jobs where ${runnable} order by priority desc, created_at asc limit 50`).all(nowSec, nowSec) as unknown as Row[];
+        row = candidates.find((c) => (sharedByRepo.get(c.repo) ?? 0) < limits.perRepo);
+      }
       if (!row) { this.db.exec('commit'); return null; }
       const expired = row.status === 'leased';
       this.db.prepare(`update jobs set status='leased', lease_owner=?, lease_until=?, attempts=attempts+1, updated_at=? where id=?`)
@@ -325,8 +350,8 @@ export class Store {
     const byStatus = Object.fromEntries((this.db.prepare('select status, count(*) as n from jobs group by status').all() as Array<{ status: string; n: number }>).map((r) => [r.status, r.n]));
     const byRepo = (this.db.prepare(`select repo, sum(status='queued') as queued, sum(status='leased') as leased, sum(status='waiting_ci') as waiting_ci, sum(status='held') as held from jobs group by repo order by repo`).all() as unknown as QueueSnapshot['byRepo']);
     const oldest = this.db.prepare(`select min(created_at) as created_at from jobs where status='queued' and ready_after<=?`).get(nowSec) as { created_at: string | null };
-    const leased = (this.db.prepare(`select id, repo, number, head_sha, lease_owner, lease_until, attempts, updated_at from jobs where status='leased' order by updated_at`).all() as unknown as Array<{ id: string; repo: string; number: number; head_sha: string; lease_owner: string; lease_until: number; attempts: number; updated_at: string }>)
-      .map((r) => ({ id: r.id, repo: r.repo, number: r.number, head: r.head_sha.slice(0, 12), owner: r.lease_owner, leaseExpiresInSec: Math.round(r.lease_until - nowSec), attempts: r.attempts, since: r.updated_at }));
+    const leased = (this.db.prepare(`select id, repo, number, head_sha, lane, lease_owner, lease_until, attempts, updated_at from jobs where status='leased' order by updated_at`).all() as unknown as Array<{ id: string; repo: string; number: number; head_sha: string; lane: string | null; lease_owner: string; lease_until: number; attempts: number; updated_at: string }>)
+      .map((r) => ({ id: r.id, repo: r.repo, number: r.number, head: r.head_sha.slice(0, 12), lane: r.lane, owner: r.lease_owner, leaseExpiresInSec: Math.round(r.lease_until - nowSec), attempts: r.attempts, since: r.updated_at }));
     const dayStart = new Date(); dayStart.setUTCHours(0, 0, 0, 0);
     return {
       at: new Date().toISOString(), byStatus, byRepo, leased,
@@ -381,7 +406,7 @@ export interface QueueSnapshot {
   at: string;
   byStatus: Record<string, number>;
   byRepo: Array<{ repo: string; queued: number; leased: number; waiting_ci: number; held: number }>;
-  leased: Array<{ id: string; repo: string; number: number; head: string; owner: string; leaseExpiresInSec: number; attempts: number; since: string }>;
+  leased: Array<{ id: string; repo: string; number: number; head: string; lane: string | null; owner: string; leaseExpiresInSec: number; attempts: number; since: string }>;
   oldestQueuedAgeSec: number;
   spendTodayUsd: number;
 }
@@ -398,7 +423,7 @@ function toChatRequest(r: ChatRequestRow): ChatRequest {
 
 interface Row {
   id: string; repo: string; number: number; head_sha: string; base_sha: string; base_ref: string; status: string; priority: number;
-  attempts: number; trigger: string; requested_by: string | null; installation_id: number | null; lease_owner: string | null;
+  attempts: number; trigger: string; requested_by: string | null; installation_id: number | null; lane: string | null; lease_owner: string | null;
   lease_until: number | null; ready_after: number; created_at: string; updated_at: string; result_json: string | null; error: string | null;
 }
 interface LessonRow {
@@ -408,7 +433,7 @@ interface LessonRow {
 function toJob(r: Row): Job {
   return {
     id: r.id, repo: r.repo, number: r.number, headSha: r.head_sha, baseSha: r.base_sha, baseRef: r.base_ref, status: r.status as JobStatus,
-    priority: r.priority, attempts: r.attempts, trigger: r.trigger as Job['trigger'], requestedBy: r.requested_by, installationId: r.installation_id,
+    priority: r.priority, attempts: r.attempts, trigger: r.trigger as Job['trigger'], requestedBy: r.requested_by, installationId: r.installation_id, lane: r.lane,
     leaseOwner: r.lease_owner, leaseUntil: r.lease_until, readyAfter: r.ready_after, createdAt: r.created_at, updatedAt: r.updated_at,
     resultJson: r.result_json, error: r.error,
   };

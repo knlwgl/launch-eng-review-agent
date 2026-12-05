@@ -34,7 +34,12 @@ chat:
   pubsub: { project: REPLACE_ME, subscription: falcon-chat-pull }
   pollSeconds: 5
   maxRoundsPerPr: 3
-workers: { concurrency: 6, perRepoConcurrency: 4, isolation: process }
+workers:
+  concurrency: 6
+  perRepoConcurrency: 4
+  isolation: process
+  # Four more review slots that only PRs touching Orbit/ may use. Those PRs also wait for the slots above like any PR.
+  lanes: [{ name: orbit, paths: ["Orbit/**"], slots: 4 }]
 limits:
   perReview: { maxCostUsd: 10, maxMinutes: 25 }
   daily: { perRepoUsd: 200, globalUsd: 500 }

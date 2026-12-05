@@ -38,12 +38,17 @@ github:
   appId: 123456
   repos: [ROKT/launch-engineering]
   pollSeconds: 30
-workers: { concurrency: 8, perRepoConcurrency: 4 }
+workers:
+  concurrency: 8
+  perRepoConcurrency: 4
+  lanes: [{ name: orbit, paths: ["Orbit/**"], slots: 4 }]
 limits:
   perReview: { maxCostUsd: 10, maxMinutes: 25 }
   daily: { perRepoUsd: 200, globalUsd: 1000 }
 http: { port: 8088 }
 ```
+
+Reserved slots: each entry of `workers.lanes` adds `slots` review slots on top of `concurrency`. Only a PR that changes a path matching one of the lane's `paths` runs in them. Such a PR takes a free lane slot first; with none free it waits for a shared slot like any other PR, under the same `concurrency` and `perRepoConcurrency` caps. No other PR ever takes a lane slot, so they sit idle when the lane has no work. The dashboard's "In review now" table shows each job's lane. A change to `lanes` applies to PRs queued after the restart.
 
 Front door: a PR link posted in the launch-engineering Google Chat space is acknowledged within seconds and reviewed; only `ROKT/launch-engineering` links are accepted. Setup in [`deploy/MAC.md`](deploy/MAC.md).
 

@@ -1,5 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { Store } from './store.ts';
 import type { ReviewRequest } from '../types.ts';
 
@@ -89,4 +93,60 @@ test('pending publications and tool-call steps round-trip', () => {
   store.finish(job.id, 'failed', { error: 'x' });
   assert.equal(store.failedSince('1970-01-01T00:00:00Z'), 1);
   assert.equal(store.lastProgressAt(), null, 'failed is not progress');
+});
+
+const orbit = { perRepo: 2, global: 2, lanes: [{ name: 'orbit', slots: 2 }] };
+const add = (store: Store, number: number, lane: string | null, priority = 0) => store.enqueue(req({ number, headSha: String(number).padStart(40, '0'), lane }), priority).job;
+
+test('a lane adds slots that only its own jobs take, and its jobs also take shared slots', () => {
+  const store = new Store(':memory:');
+  for (const n of [1, 2, 3]) add(store, n, null);
+  for (const n of [4, 5, 6, 7, 8]) add(store, n, 'orbit');
+  const claimed = [];
+  for (let w = 0; w < 6; w++) claimed.push(store.claim(`w${w}`, 300, orbit)?.number ?? null);
+  // Orbit takes its two slots first. The two shared slots go by age: #1 and #2. Nothing is left for #3 or the other Orbit jobs.
+  assert.deepEqual(claimed, [4, 5, 1, 2, null, null]);
+
+  // A shared slot frees up: the oldest job in the queue takes it, Orbit or not.
+  store.finish(store.enqueue(req({ number: 1, headSha: '1'.padStart(40, '0') })).job.id, 'published');
+  assert.equal(store.claim('w6', 300, orbit)?.number, 3);
+  store.finish(store.enqueue(req({ number: 2, headSha: '2'.padStart(40, '0') })).job.id, 'published');
+  assert.equal(store.claim('w7', 300, orbit)?.number, 6, 'an Orbit job takes a shared slot when its own are full');
+  assert.equal(store.claim('w8', 300, orbit), null, 'two Orbit slots and two shared slots are all in use');
+
+  // An Orbit slot frees up: the Orbit job in a shared slot now counts against the lane, so a shared slot is free again.
+  store.finish(store.enqueue(req({ number: 4, headSha: '4'.padStart(40, '0') })).job.id, 'published');
+  assert.equal(store.claim('w9', 300, orbit)?.number, 7);
+  assert.equal(store.claim('w10', 300, orbit), null);
+});
+
+test('no other job takes a free lane slot, however long the shared queue', () => {
+  const store = new Store(':memory:');
+  for (let n = 1; n <= 60; n++) add(store, n, null, 10);
+  assert.deepEqual([store.claim('a', 300, orbit)?.number, store.claim('b', 300, orbit)?.number], [1, 2]);
+  assert.equal(store.claim('c', 300, orbit), null, 'the lane slots stay empty');
+  add(store, 99, 'orbit');
+  assert.equal(store.claim('d', 300, orbit)?.number, 99, 'a lane job behind 58 higher-priority jobs still gets its slot');
+});
+
+test('with no lanes configured a job that names one is an ordinary job', () => {
+  const store = new Store(':memory:');
+  add(store, 1, 'orbit'); add(store, 2, 'orbit'); add(store, 3, 'orbit');
+  assert.deepEqual([1, 2, 3].map(() => store.claim('w', 300, limits)?.number ?? null), [1, 2, null], 'the per-repo cap of 2 applies');
+});
+
+test('a database made before lanes gains the column on open', () => {
+  const path = join(mkdtempSync(join(tmpdir(), 'falcon-store-')), 'falcon.sqlite3');
+  const old = new DatabaseSync(path);
+  old.exec(`create table jobs(id text primary key, repo text not null, number integer not null, head_sha text not null, base_sha text not null,
+    base_ref text not null, status text not null, priority integer not null default 0, attempts integer not null default 0,
+    trigger text not null, requested_by text, installation_id integer, lease_owner text, lease_until real,
+    ready_after real not null default 0, created_at text not null, updated_at text not null, result_json text, error text, unique(repo, number, head_sha));
+    insert into jobs(id,repo,number,head_sha,base_sha,base_ref,status,trigger,created_at,updated_at) values('old','ROKT/x',1,'${'a'.repeat(40)}','${'b'.repeat(40)}','main','queued','poll','2026-01-01','2026-01-01');`);
+  old.close();
+  const store = new Store(path);
+  assert.equal(store.job('old')?.lane, null);
+  assert.equal(add(store, 2, 'orbit').lane, 'orbit');
+  new Store(path).close(); // A second open must not fail on the column that is already there.
+  store.close();
 });

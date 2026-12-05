@@ -17,6 +17,8 @@ export interface ReviewRequest {
   trigger: Trigger;
   requestedBy?: string | undefined;
   installationId?: number | undefined;
+  /** The reserved lane this PR may run in (config `workers.lanes`); absent or null for none. */
+  lane?: string | null | undefined;
   receivedAt: string;
 }
 
@@ -108,6 +110,8 @@ export interface Job {
   trigger: Trigger;
   requestedBy: string | null;
   installationId: number | null;
+  /** The reserved lane this job may run in, or null: it runs in the shared slots only. */
+  lane: string | null;
   leaseOwner: string | null;
   leaseUntil: number | null;
   readyAfter: number;

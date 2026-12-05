@@ -8,7 +8,7 @@ import { buildContext } from './context.ts';
 import { sweepGate } from './gate.ts';
 import { registerStoreGauges, startStatusServer } from './http.ts';
 import { CHAT_SCOPES, GoogleChatApi, PUBSUB_SCOPES, PubSubPuller, flushChatOutbox, handleChatMessage, parseChatEvent, pollChatSpaces, resolvePendingChatRequests, serviceAccountTokens } from './ingress/chat.ts';
-import { pollRepository } from './ingress/github.ts';
+import { pollRepository, pullLane } from './ingress/github.ts';
 import { log } from './log.ts';
 import { metrics } from './metrics.ts';
 import { OctokitGitHub } from './publisher/github.ts';
@@ -26,9 +26,10 @@ export async function serve(config: Config, signal: AbortSignal): Promise<void> 
   const store = new Store(join(config.stateDir, 'falcon.sqlite3'));
   const ctx = buildContext(config, store);
   const owner = `${hostname()}:${process.pid}`;
+  const lanes = config.workers.lanes.map(({ name, slots }) => ({ name, slots }));
   registerStoreGauges(store);
   const http = config.http.port > 0 ? startStatusServer(config, store, log) : null;
-  log.info({ owner, mode: ctx.auth.mode, isolation: config.workers.isolation, dryRun: config.dryRun, chat: config.chat.enabled, repos: config.github.repos, concurrency: config.workers.concurrency, http: config.http.port || 'off' }, 'falcon serving');
+  log.info({ owner, mode: ctx.auth.mode, isolation: config.workers.isolation, dryRun: config.dryRun, chat: config.chat.enabled, repos: config.github.repos, concurrency: config.workers.concurrency, lanes, http: config.http.port || 'off' }, 'falcon serving');
 
   const loops: Array<Promise<void>> = [];
   const every = (ms: number, name: string, fn: () => Promise<unknown>) => loops.push((async () => {
@@ -60,7 +61,7 @@ export async function serve(config: Config, signal: AbortSignal): Promise<void> 
     const json = process.env[config.chat.serviceAccountEnv];
     if (!json) throw new Error(`chat.enabled requires ${config.chat.serviceAccountEnv} in the environment`);
     const chat = new GoogleChatApi(serviceAccountTokens(json, CHAT_SCOPES));
-    const intake = { config, store, log };
+    const intake = { config, store, log, lane: async (repo: string, number: number) => pullLane(config, new OctokitGitHub(await ctx.auth.octokitFor(repo), null), repo, number, log) };
     if (config.chat.pubsub.project && config.chat.pubsub.subscription) {
       const puller = new PubSubPuller(serviceAccountTokens(json, PUBSUB_SCOPES), config.chat.pubsub.project, config.chat.pubsub.subscription);
       loops.push((async () => {
@@ -84,12 +85,12 @@ export async function serve(config: Config, signal: AbortSignal): Promise<void> 
     every(1000, 'chat_outbox', () => flushChatOutbox(store, chat, log));
   }
 
-  // Workers.
-  for (let i = 0; i < config.workers.concurrency; i++) {
+  // Workers: one per shared slot, plus one per reserved lane slot. Any worker runs any job; `claim` keeps the counts.
+  for (let i = 0; i < config.workers.concurrency + lanes.reduce((n, l) => n + l.slots, 0); i++) {
     const me = `${owner}#${i}`;
     loops.push((async () => {
       while (!signal.aborted) {
-        const job = store.claim(me, config.workers.leaseSeconds, { perRepo: config.workers.perRepoConcurrency, global: config.workers.concurrency });
+        const job = store.claim(me, config.workers.leaseSeconds, { perRepo: config.workers.perRepoConcurrency, global: config.workers.concurrency, lanes });
         if (!job) { await sleep(1000, signal); continue; }
         try {
           if (config.workers.isolation === 'process') await runInChild(config, store, job.id, me, signal);

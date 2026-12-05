@@ -63,7 +63,7 @@ function dashboard(store: Store): string {
   const recent = store.recentJobs(40);
   const statusRow = Object.entries(snap.byStatus).map(([s, n]) => `<span class="pill">${esc(s)} <b>${n}</b></span>`).join(' ');
   const repoRows = snap.byRepo.map((r) => `<tr><td>${esc(r.repo)}</td><td>${r.queued}</td><td>${r.leased}</td><td>${r.waiting_ci}</td><td>${r.held}</td></tr>`).join('');
-  const leasedRows = snap.leased.map((l) => `<tr><td>${esc(l.repo)}#${l.number}</td><td><code>${esc(l.head)}</code></td><td>${esc(l.owner)}</td><td>${l.attempts}</td><td>${l.leaseExpiresInSec}s</td><td>${esc(l.since)}</td></tr>`).join('');
+  const leasedRows = snap.leased.map((l) => `<tr><td>${esc(l.repo)}#${l.number}</td><td><code>${esc(l.head)}</code></td><td>${esc(l.lane ?? '')}</td><td>${esc(l.owner)}</td><td>${l.attempts}</td><td>${l.leaseExpiresInSec}s</td><td>${esc(l.since)}</td></tr>`).join('');
   const recentRows = recent.map((j) => `<tr><td><a href="/api/jobs/${esc(j.id)}">${esc(j.id.slice(0, 8))}</a></td><td>${esc(j.repo)}#${j.number}</td><td>${esc(j.status)}</td><td>${j.attempts}</td><td>${j.wallMs == null ? '' : Math.round(j.wallMs / 1000) + 's'}</td><td>${j.costUsd == null ? '' : '$' + j.costUsd.toFixed(3)}</td><td>${esc(j.updatedAt)}</td><td class="muted">${esc(j.error ?? '')}</td></tr>`).join('');
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>Falcon review engine</title>
 <style>body{font:14px/1.4 system-ui,sans-serif;margin:24px;color:#1a1a1a}h1{font-size:20px}h2{font-size:15px;margin-top:28px}table{border-collapse:collapse;width:100%}th,td{text-align:left;padding:4px 8px;border-bottom:1px solid #e5e5e5;vertical-align:top}th{font-weight:600;color:#555}.pill{display:inline-block;background:#f1f1f1;border-radius:12px;padding:2px 10px;margin-right:6px}.muted{color:#777;font-size:12px}code{font-size:12px}.kpi{display:flex;gap:24px;margin:12px 0}.kpi div{background:#f7f7f7;padding:10px 14px;border-radius:8px}.kpi b{display:block;font-size:20px}</style></head><body>
@@ -72,7 +72,7 @@ function dashboard(store: Store): string {
 <div class="kpi"><div>Oldest queued<b>${snap.oldestQueuedAgeSec}s</b></div><div>In review<b>${snap.leased.length}</b></div><div>Spend today (est.)<b>$${snap.spendTodayUsd.toFixed(2)}</b></div></div>
 <p>${statusRow || '<span class="muted">no jobs yet</span>'}</p>
 <h2>By repository</h2><table><tr><th>Repository</th><th>Queued</th><th>In review</th><th>Waiting CI</th><th>Held</th></tr>${repoRows || '<tr><td colspan="5" class="muted">none</td></tr>'}</table>
-<h2>In review now</h2><table><tr><th>PR</th><th>Head</th><th>Worker</th><th>Attempt</th><th>Lease left</th><th>Since</th></tr>${leasedRows || '<tr><td colspan="6" class="muted">none</td></tr>'}</table>
+<h2>In review now</h2><table><tr><th>PR</th><th>Head</th><th>Lane</th><th>Worker</th><th>Attempt</th><th>Lease left</th><th>Since</th></tr>${leasedRows || '<tr><td colspan="7" class="muted">none</td></tr>'}</table>
 <h2>Recent jobs</h2><table><tr><th>Job</th><th>PR</th><th>Status</th><th>Attempts</th><th>Wall</th><th>Cost</th><th>Updated</th><th>Note</th></tr>${recentRows || '<tr><td colspan="8" class="muted">none</td></tr>'}</table>
 </body></html>`;
 }

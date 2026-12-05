@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AddressInfo } from 'node:net';
 import { AlertState, evaluateAlerts } from './alerts.ts';
-import { ConfigSchema } from './config.ts';
+import { ConfigSchema, laneFor } from './config.ts';
+import { pollRepository, pullLane, type GitHubAuth } from './ingress/github.ts';
 import { registerStoreGauges, startStatusServer } from './http.ts';
 import { log } from './log.ts';
 import { Counter, Histogram, Registry } from './metrics.ts';
@@ -110,4 +111,42 @@ test('alerts fire on sustained stall, spend near cap and repeated failures, and 
   const cleared = state.transition(new Map());
   assert.equal(cleared.length, 3);
   assert.ok(cleared.every((m) => m.startsWith('🟢 Cleared')));
+});
+
+test('a lane is picked from the changed paths; with no lanes GitHub is not asked', async () => {
+  const config = ConfigSchema.parse({ workers: { lanes: [{ name: 'orbit', paths: ['Orbit/**'], slots: 4 }] } });
+  assert.equal(laneFor(config, ['merlin/a.js', 'Orbit/api/app.py']), 'orbit', 'one Orbit path is enough');
+  assert.equal(laneFor(config, ['merlin/a.js', 'orbit-docs/x.md']), null);
+  assert.throws(() => ConfigSchema.parse({ workers: { lanes: [{ name: 'orbit', paths: ['Orbit/**'], slots: 1 }, { name: 'orbit', paths: ['x/**'], slots: 1 }] } }), /unique/);
+
+  let asked = 0;
+  const github = (paths: string[] | null | Error) => ({ changedPaths: async () => { asked++; if (paths instanceof Error) throw paths; return paths; } });
+  assert.equal(await pullLane(config, github(['Orbit/a.py']), 'ROKT/x', 1, log), 'orbit');
+  assert.equal(await pullLane(config, github(null), 'ROKT/x', 1, log), null, 'a file list GitHub cut short matches nothing');
+  assert.equal(await pullLane(config, github(new Error('502')), 'ROKT/x', 1, log), null, 'a GitHub failure costs the lane, not the review');
+  asked = 0;
+  assert.equal(await pullLane(ConfigSchema.parse({}), github(['Orbit/a.py']), 'ROKT/x', 1, log), null);
+  assert.equal(asked, 0);
+});
+
+test('the poll queues each new PR in its lane and lists the files once per commit', async () => {
+  const config = ConfigSchema.parse({ github: { repos: ['ROKT/x'] }, workers: { lanes: [{ name: 'orbit', paths: ['Orbit/**'], slots: 4 }] } });
+  const soon = new Date(Date.now() + 60_000).toISOString();
+  const pr = (number: number) => ({ number, updated_at: soon, draft: false, user: { type: 'User' }, head: { sha: String(number).repeat(40) }, base: { sha: 'b'.repeat(40), ref: 'main' } });
+  const files: Record<number, string[]> = { 1: ['Orbit/a.py', 'merlin/a.js'], 2: ['merlin/a.js'] };
+  let listed = 0;
+  const pulls = { list: 'list', listFiles: 'files' };
+  const octokit = { pulls, paginate: async (fn: string, params: { pull_number?: number }, map?: (r: { data: unknown[] }, done: () => void) => unknown[]) => {
+    if (fn === pulls.list) return map!({ data: [pr(1), pr(2)] }, () => undefined);
+    listed++;
+    return files[params.pull_number!]!.map((filename) => ({ filename }));
+  } };
+  const auth = { octokitFor: async () => octokit, installationIdFor: async () => null } as unknown as GitHubAuth;
+  const store = new Store(':memory:');
+  assert.equal(await pollRepository(auth, store, 'ROKT/x', log, config), 2);
+  store.setCursor('poll:ROKT/x', '2000-01-01T00:00:00Z'); // The same PRs come round again, as after a comment on each.
+  assert.equal(await pollRepository(auth, store, 'ROKT/x', log, config), 0);
+  assert.equal(listed, 2, 'a commit that already has a job is not listed again');
+  assert.deepEqual(store.recentJobs().map((j) => [j.number, j.lane]).sort(), [[1, 'orbit'], [2, null]], 'one Orbit path puts the PR in the lane');
+  store.close();
 });
