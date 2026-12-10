@@ -10,7 +10,7 @@ import type { Lesson, PullMeta } from '../types.ts';
 export function systemPrompt(policy: PolicyPack, lessons: Lesson[]): string {
   const rules = policy.rules.filter((r) => r.enabled).map((r) => {
     const ex = r.examples.map((e) => [e.bad && `    bad: ${e.bad}`, e.good && `    good: ${e.good}`, e.note && `    note: ${e.note}`].filter(Boolean).join('\n')).join('\n');
-    return `- [${r.id}] ${r.title} (severity ${r.severity}; paths ${r.paths.join(', ')})\n  ${r.guidance.trim().replace(/\n/g, '\n  ')}${ex ? '\n' + ex : ''}`;
+    return `- [${r.id}] ${r.title} (severity ${r.severity}; paths ${r.paths.join(', ')}${policy.verdict.advisoryRules.includes(r.id) ? '; advisory: never stops the PR, so file a code defect under another rule' : ''})\n  ${r.guidance.trim().replace(/\n/g, '\n  ')}${ex ? '\n' + ex : ''}`;
   }).join('\n');
   const standards = policy.standards.map((s) => `### ${s.title}${s.paths.join(',') !== '**' ? ` (${s.paths.join(', ')})` : ''}\n${s.text.trim()}`).join('\n\n');
   const lessonBlock = lessons.length

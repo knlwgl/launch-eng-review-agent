@@ -178,3 +178,16 @@ test('a late finding is shown and does not hold the approval; a finding on a cha
   assert.equal(mixed.notApproved?.title, 'Not approved: 1 finding to fix (1 P3)', 'the count is the findings that hold');
   assert.match(mixed.brief, /To merge: fix it and post the PR link again/);
 });
+
+test('a finding under an advisory rule is shown but never blocks or holds the approval', () => {
+  const policy = parsePolicy('version: 1\nname: p\nverdict: { mode: approve, advisoryRules: [docs] }', 'p');
+  const docs = f({ ruleId: 'docs', blocking: false });
+  assert.equal(decideVerdict(policy, [docs]).verdict, 'approve', 'a P1 under an advisory rule does not stop the PR');
+  assert.equal(decideVerdict(policy, [f({ ruleId: 'docs', severity: 'medium', blocking: false })]).verdict, 'approve', 'nor does a P2');
+  assert.equal(decideVerdict(policy, [docs, f({ ruleId: 'other', severity: 'medium', blocking: false })]).verdict, 'comment', 'a P2 under another rule still holds');
+  assert.equal(decideVerdict(policy, [docs, f({ ruleId: 'other', blocking: false })]).verdict, 'comment', 'an unconfirmed P1 under another rule still goes to a person');
+  const out = renderReview(policy, meta, { summary: 'S', confidence: 'high', findings: [docs], reviewedFiles: ['h.py'], lenses: ['correctness'], questions: [] }, anchors, new Map());
+  assert.equal(out.event, 'APPROVE');
+  assert.match(out.comments[0]!.body, /Advisory, does not hold approval · P1 · docs/);
+  assert.match(out.brief, /P1 \(advisory\)/);
+});

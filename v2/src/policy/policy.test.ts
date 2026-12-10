@@ -122,3 +122,12 @@ test('commentOnly paths from the central pack and the repository pack both apply
   assert.deepEqual(merged.verdict.commentOnly, ['**/infra/**', '**/*.tf']);
   assert.deepEqual(mergePolicies(base, parsePolicy('version: 1\nname: repo\nverdict: { mode: approve }\n', 'repo')).verdict.commentOnly, ['**/infra/**']);
 });
+
+test('advisory rules never block, and a repository cannot make an engine rule advisory', () => {
+  const base = parsePolicy('version: 1\nname: base\nrules:\n  - { id: secrets, title: S, severity: high, guidance: g }', 'base');
+  const overlay = parsePolicy('version: 1\nname: repo\nverdict: { advisoryRules: [secrets, docs] }\nrules:\n  - { id: docs, title: D, severity: low, guidance: g }\n  - { id: secrets, title: S2, severity: low, guidance: g }', 'repo');
+  const merged = mergePolicies(base, overlay);
+  assert.deepEqual(merged.verdict.advisoryRules, ['docs'], 'an engine rule id stays out, even when the overlay redefines it');
+  const { kept } = applyPolicy(merged, [finding({ id: '1', ruleId: 'docs' }), finding({ id: '2', ruleId: 'secrets' }), finding({ id: '3' })]);
+  assert.deepEqual(kept.map((f) => [f.id, f.blocking]), [['1', false], ['2', true], ['3', true]]);
+});

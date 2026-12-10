@@ -37,6 +37,8 @@ export const PolicyPackSchema = z.object({
     holdOn: z.array(severity).default(['medium', 'low']),
     /** Changed paths a person must approve: a PR that touches one gets comments from Falcon, never an approval. */
     commentOnly: z.array(glob).default([]),
+    /** Rule ids whose findings never block or hold: Falcon shows them and the author fixes forward. A repository pack may name only its own rules, never one from the engine pack. */
+    advisoryRules: z.array(z.string()).default([]),
     checkRun: z.boolean().default(true),
     /** Blocking findings must pass the verifier before they can block. */
     verifyBlocking: z.boolean().default(true),
