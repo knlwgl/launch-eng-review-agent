@@ -5,7 +5,7 @@ import type { Worktree } from '../evidence/git.ts';
 import { parsePolicy } from '../policy/load.ts';
 import { buildTools, type ToolState } from './tools.ts';
 
-test('a submission accepted with unresolved problems is downgraded to medium confidence', async () => {
+test('a submission accepted with unresolved problems is marked incomplete', async () => {
   const worktree = { exists: () => true, readText: () => 'def handler(user):\n    return user.name\n', resolve: (p: string) => p } as unknown as Worktree;
   const state: ToolState = { calls: 0, accepted: null, rejectedSubmissions: 0 };
   const tools = buildTools(worktree, parseUnifiedDiff(''), parsePolicy('version: 1\nname: p', 'p'), { baseRead: async () => null, changedFiles: ['svc.py', 'other.py'] }, state);
@@ -13,12 +13,13 @@ test('a submission accepted with unresolved problems is downgraded to medium con
   const base = { summary: 's', confidence: 'high' as const, lenses_completed: ['correctness'], questions: [], findings: [], risks: [{ risk: 'null user', held: false, checked: 'handler.py' }, { risk: 'bad import', held: false, checked: 'handler.py' }] };
   // Omits other.py every time: rejected three times, then accepted with the problem still there.
   for (let i = 0; i < 4; i++) await submit.run({ ...base, reviewed_files: ['svc.py'] } as never);
-  assert.equal(state.accepted?.submission.confidence, 'medium');
+  assert.equal(state.accepted?.incomplete, true);
 
   const clean: ToolState = { calls: 0, accepted: null, rejectedSubmissions: 0 };
   const okTools = buildTools(worktree, parseUnifiedDiff(''), parsePolicy('version: 1\nname: p', 'p'), { baseRead: async () => null, changedFiles: ['svc.py'] }, clean);
   await okTools.find((t) => t.name === 'submit_review')!.run({ ...base, reviewed_files: ['svc.py'] } as never);
   assert.equal(clean.accepted?.submission.confidence, 'high');
+  assert.equal(clean.accepted?.incomplete, false);
 
   // Fewer than two probed risks: rejected like any other problem, so the review cannot approve.
   const lazy: ToolState = { calls: 0, accepted: null, rejectedSubmissions: 0 };

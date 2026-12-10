@@ -109,9 +109,9 @@ export const claudeReviewer: Reviewer = {
     }
     if (stopReason) throw new Incomplete(stopReason);
     if (!state.accepted) throw new Incomplete('The model did not produce a verifiable review.');
-    const { submission, findings } = state.accepted;
+    const { submission, findings, incomplete } = state.accepted;
     return {
-      output: { summary: submission.summary.trim(), confidence: submission.confidence, findings, reviewedFiles: submission.reviewed_files, lenses: submission.lenses_completed, questions: submission.questions, risks: submission.risks },
+      output: { summary: submission.summary.trim(), confidence: incomplete ? 'low' : submission.confidence, findings, reviewedFiles: submission.reviewed_files, lenses: submission.lenses_completed, questions: submission.questions, risks: submission.risks },
       usage,
     };
   },
