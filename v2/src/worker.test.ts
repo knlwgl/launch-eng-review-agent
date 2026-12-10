@@ -438,7 +438,7 @@ test('approve mode: a review that does not cover every in-scope file only commen
   const f = approveFixture();
   const github = new FakeGitHub(meta(f.origin, f.headSha, f.baseSha));
   const { outcome } = await runJob(f, github, scriptedReviewer({ reviewedFiles: [] }));
-  assert.equal(outcome.output?.confidence, 'medium');
+  assert.equal(outcome.output?.confidence, 'low');
   assert.equal(github.posted[0]?.event, 'COMMENT');
 });
 

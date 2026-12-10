@@ -71,8 +71,12 @@ export interface Finding {
 
 export interface ReviewOutput {
   summary: string;
-  /** Medium confidence means a material question remains; the verdict is then comment-only regardless of policy mode. */
-  confidence: 'high' | 'medium';
+  /**
+   * high: no material question remains. medium: a question remains; the review still approves when nothing blocks or holds,
+   * and a blocking finding becomes comment-only. low: set by the host, never the model, when the review is incomplete
+   * (files not read, findings it could not verify); the verdict is then comment-only regardless of policy mode.
+   */
+  confidence: 'high' | 'medium' | 'low';
   findings: Finding[];
   reviewedFiles: string[];
   lenses: string[];
