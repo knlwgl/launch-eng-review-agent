@@ -27,6 +27,20 @@ test('ci: the merge gate check is never counted as CI', async () => {
   assert.equal(await new OctokitGitHub(octokit, null).ci('acme/demo', HEAD), 'success');
 });
 
+test('ci: a red silent fleet review is advisory and never counts as CI', async () => {
+  const github = (statuses: Array<{ context: string; state: string; updated_at: string }>, runs: Array<Record<string, unknown>> = []) => new OctokitGitHub({
+    repos: { getCombinedStatusForRef: async () => ({ data: { state: 'failure', statuses } }) },
+    checks: { listForRef: {} },
+    paginate: async () => runs,
+  } as unknown as Octokit, null);
+  const at = new Date().toISOString();
+  const fleet = { context: 'silent fleet review', state: 'failure', updated_at: at };
+  assert.equal(await github([fleet]).ci('acme/demo', HEAD), 'none', 'alone it is no CI at all');
+  assert.equal(await github([fleet, { context: 'buildkite/demo', state: 'success', updated_at: at }]).ci('acme/demo', HEAD), 'success');
+  assert.equal(await github([fleet, { context: 'buildkite/demo', state: 'failure', updated_at: at }]).ci('acme/demo', HEAD), 'failure', 'a real failure still counts');
+  assert.equal(await github([], [{ name: 'silent fleet review', status: 'completed', conclusion: 'failure' }, { name: 'build', status: 'completed', conclusion: 'success' }]).ci('acme/demo', HEAD), 'success', 'also as a check run');
+});
+
 test('postGate: a pass is a completed success; anything else stays in progress, never neutral', async () => {
   const sent: Array<Record<string, unknown>> = [];
   const octokit = { checks: { create: async (args: Record<string, unknown>) => { sent.push(args); return { data: {} }; } } } as unknown as Octokit;

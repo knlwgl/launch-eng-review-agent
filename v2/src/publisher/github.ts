@@ -30,6 +30,8 @@ export interface GitHubPort {
 const split = (repo: string) => { const [owner, name] = repo.split('/'); if (!owner || !name) throw new Error('repo must be owner/name'); return { owner, repo: name }; };
 const status = (error: unknown) => (error as { status?: number }).status;
 
+const ADVISORY_CHECKS = new Set(['silent fleet review']);
+
 export class OctokitGitHub implements GitHubPort {
   private readonly octokit: Octokit;
   private readonly botLogin: string | null;
@@ -52,8 +54,9 @@ export class OctokitGitHub implements GitHubPort {
       this.octokit.paginate(this.octokit.checks.listForRef, { ...r, ref: sha, filter: 'latest', per_page: 100 }),
     ]);
     // The merge gate waits on approvals, not on CI: counting it would defer every unapproved PR forever.
-    const runs = checks.filter((c) => c.name !== CHECK_NAME && c.name !== GATE_NAME);
-    const statuses = combined.data.statuses;
+    // Advisory reviewers report as a status or a check but never gate a merge: a red one is a finding, not a CI failure.
+    const runs = checks.filter((c) => c.name !== CHECK_NAME && c.name !== GATE_NAME && !ADVISORY_CHECKS.has(c.name));
+    const statuses = combined.data.statuses.filter((s) => !ADVISORY_CHECKS.has(s.context));
     if (!runs.length && !statuses.length) return 'none';
     // A check that has sat pending for a long time is stalled, not running: a blocked build step waits for a person.
     const cutoff = Date.now() - stalledAfterMs;
