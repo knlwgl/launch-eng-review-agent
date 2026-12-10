@@ -44,7 +44,9 @@ export function mergePolicies(base: PolicyPack, overlay: PolicyPack): PolicyPack
     ...overlay,
     name: `${base.name}+${overlay.name}`,
     scope: { include: overlay.scope.include, exclude: [...base.scope.exclude, ...overlay.scope.exclude] },
-    verdict: { ...base.verdict, ...overlay.verdict, mode, maxMode: base.verdict.maxMode, commentOnly: [...base.verdict.commentOnly, ...overlay.verdict.commentOnly] },
+    verdict: { ...base.verdict, ...overlay.verdict, mode, maxMode: base.verdict.maxMode, commentOnly: [...base.verdict.commentOnly, ...overlay.verdict.commentOnly],
+      // An overlay cannot quiet an engine rule (secrets, authorization): it may make only its own rules advisory.
+      advisoryRules: [...base.verdict.advisoryRules, ...overlay.verdict.advisoryRules.filter((id) => !base.rules.some((r) => r.id === id))] },
     lenses: overlay.lenses.length ? overlay.lenses : base.lenses,
     budgets: { ...base.budgets, ...overlay.budgets },
     context: {
@@ -86,7 +88,12 @@ export function blocks(policy: PolicyPack, severity: Severity): boolean {
   return policy.verdict.blockOn.includes(severity);
 }
 
-/** Deterministic post-processing the model cannot override: suppressions, scope, blocking derived from severity. */
+/** A finding under an advisory rule is shown but never blocks or holds the approval. */
+export function isAdvisory(policy: PolicyPack, finding: Pick<Finding, 'ruleId'>): boolean {
+  return !!finding.ruleId && policy.verdict.advisoryRules.includes(finding.ruleId);
+}
+
+/** Deterministic post-processing the model cannot override: suppressions, scope, blocking derived from severity and advisory rules. */
 export function applyPolicy(policy: PolicyPack, findings: Finding[]): { kept: Finding[]; dropped: Array<{ finding: Finding; reason: string }> } {
   const kept: Finding[] = [];
   const dropped: Array<{ finding: Finding; reason: string }> = [];
@@ -94,7 +101,7 @@ export function applyPolicy(policy: PolicyPack, findings: Finding[]): { kept: Fi
     if (!inScope(policy, finding.path)) { dropped.push({ finding, reason: 'path out of policy scope' }); continue; }
     const suppressed = isSuppressed(policy, finding);
     if (suppressed) { dropped.push({ finding, reason: `suppressed: ${suppressed}` }); continue; }
-    kept.push({ ...finding, blocking: blocks(policy, finding.severity) });
+    kept.push({ ...finding, blocking: blocks(policy, finding.severity) && !isAdvisory(policy, finding) });
   }
   return { kept, dropped };
 }

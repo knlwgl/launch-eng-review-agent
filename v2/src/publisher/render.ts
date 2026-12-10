@@ -1,4 +1,5 @@
 import type { PolicyPack } from '../policy/schema.ts';
+import { isAdvisory } from '../policy/load.ts';
 import type { Anchors } from '../evidence/diff.ts';
 import type { Finding, PullMeta, ReviewOutput, Verdict } from '../types.ts';
 
@@ -22,8 +23,9 @@ export interface RenderedReview {
 }
 
 // P0 and P1 block (the pack's blockOn). P2 and P3 hold the approval (holdOn). Only a nit lets the bot approve.
-// A late finding is the exception: it is shown and never holds.
-const holds = (policy: PolicyPack, f: Finding) => policy.verdict.holdOn.includes(f.severity) && !f.late;
+// A late finding and a finding under an advisory rule are the exceptions: each is shown and never holds or blocks.
+const holds = (policy: PolicyPack, f: Finding) => policy.verdict.holdOn.includes(f.severity) && !f.late && !isAdvisory(policy, f);
+const serious = (policy: PolicyPack, f: Finding) => (f.blocking || policy.verdict.blockOn.includes(f.severity)) && !isAdvisory(policy, f);
 
 /**
  * Marks the late findings of a re-review: a P3 on a line that `changedSince` (the diff from the last reviewed commit,
@@ -42,7 +44,7 @@ export function markLate(findings: Finding[], changedSince: Anchors, lastRound: 
 const sevLabel: Record<Finding['severity'], string> = { critical: 'P0', high: 'P1', medium: 'P2', low: 'P3', info: 'Nit' };
 
 export function decideVerdict(policy: PolicyPack, findings: Finding[], confidence: ReviewOutput['confidence'] = 'high', override: string | null = null): { verdict: Verdict; blocking: Finding[]; overridden: boolean } {
-  const severe = findings.filter((f) => f.blocking || policy.verdict.blockOn.includes(f.severity));
+  const severe = findings.filter((f) => serious(policy, f));
   const blocking = severe.filter((f) => f.blocking && (!policy.verdict.verifyBlocking || f.verified?.real !== false));
   if (override && blocking.length) return { verdict: 'comment', blocking: [], overridden: true };
   // A reviewer that is not sure may ask, never decide: medium confidence is comment-only whatever the policy allows.
@@ -66,7 +68,7 @@ export function renderReview(policy: PolicyPack, meta: PullMeta, output: ReviewO
   for (const f of ordered) {
     const still = priorOpen.has(f.fingerprint) ? ' · still open from an earlier head' : '';
     const verified = f.verified ? (f.verified.real ? '' : ` · verifier disagrees (${Math.round(f.verified.confidence * 100)}%): ${f.verified.reason}`) : '';
-    const text = `**${f.blocking ? 'Blocking' : f.late ? 'Late finding, does not hold approval' : holds(policy, f) ? 'Holds approval' : 'Non-blocking'} · ${sevLabel[f.severity]}${f.ruleId ? ` · ${f.ruleId}` : ''}** — ${f.title}${still}\n\n` +
+    const text = `**${f.blocking ? 'Blocking' : isAdvisory(policy, f) ? 'Advisory, does not hold approval' : f.late ? 'Late finding, does not hold approval' : holds(policy, f) ? 'Holds approval' : 'Non-blocking'} · ${sevLabel[f.severity]}${f.ruleId ? ` · ${f.ruleId}` : ''}** — ${f.title}${still}\n\n` +
       `Scenario: ${f.scenario}\n\nImpact: ${f.impact}\n\nEvidence: \`${f.evidence}\`\n\nFix: ${f.fix}${verified}\n\n` +
       `<sub>Finding \`${f.id}\`. React 👍/👎 or reply to teach the reviewer.</sub>\n${findingTag(f.id)}`;
     if (anchors.has(f.path, f.side, f.line)) comments.push({ path: f.path, line: f.line, side: f.side, body: text, findingId: f.id });
@@ -79,7 +81,7 @@ export function renderReview(policy: PolicyPack, meta: PullMeta, output: ReviewO
     : disputed > 0 ? `Comments only — ${disputed} blocking finding${disputed === 1 ? '' : 's'} disputed by the verifier; a human decides`
     : held > 0 ? `Comments only — ${held} finding${held === 1 ? '' : 's'} to fix before Falcon approves`
     : 'Reviewed — no blocking findings';
-  const notApproved = verdict === 'comment' && !overridden ? whyNotApproved(policy, output, blocking.length, output.findings.filter((f) => f.blocking || policy.verdict.blockOn.includes(f.severity)).length - blocking.length) : null;
+  const notApproved = verdict === 'comment' && !overridden ? whyNotApproved(policy, output, blocking.length, output.findings.filter((f) => serious(policy, f)).length - blocking.length) : null;
   const notice = verdict === 'comment' ? ' This comment-only review does not withdraw earlier approvals or change requests.' : '';
   const lines = [
     `### Falcon review: ${headline}`,
@@ -103,7 +105,7 @@ export function renderReview(policy: PolicyPack, meta: PullMeta, output: ReviewO
   const nits = ordered.length - open.length;
   const brief = [
     overridden ? `Blocking findings overridden by @${override}'s approval.` : '',
-    open.length ? [...open.slice(0, 5).map((f) => `• ${sevLabel[f.severity]}${f.late ? ' (late)' : ''} · ${f.path}:${f.line} — ${oneLine(f.title)}`), ...(open.length > 5 ? [`• ${open.length - 5} more in the full review`] : [])].join('\n')
+    open.length ? [...open.slice(0, 5).map((f) => `• ${sevLabel[f.severity]}${f.late ? ' (late)' : isAdvisory(policy, f) ? ' (advisory)' : ''} · ${f.path}:${f.line} — ${oneLine(f.title)}`), ...(open.length > 5 ? [`• ${open.length - 5} more in the full review`] : [])].join('\n')
       : nits ? `${plural(nits, 'nit')} in the full review. None needs a fix.` : 'No findings.',
     notApproved && output.questions.length ? ['Questions for the author:', ...output.questions.slice(0, 3).map((q) => `• ${oneLine(q).slice(0, 300)}`)].join('\n') : '',
     late ? `Late: ${LATE}` : '',
