@@ -245,7 +245,7 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
       }
     }
     phase('verify');
-    // A review that does not account for every in-scope file is incomplete: medium confidence, comment-only.
+    // A review that does not account for every in-scope file is incomplete: low confidence, comment-only.
     const unreviewed = inScopeFiles.filter((p) => !output.reviewedFiles.includes(p));
     if (unreviewed.length) log.info({ unreviewed }, 'review did not cover every in-scope file');
     // Which file keeps this PR for a person. It leads the review summary and the Chat reply.
@@ -253,7 +253,7 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
       : humanPath ? `This PR changes ${humanPath}, so Falcon only comments: the policy pack keeps this path for a person's approval.\n\n`
       : '';
     const summary = `${lead}${output.summary}`;
-    const finalOutput: ReviewOutput = { ...output, summary, findings: kept, confidence: unreviewed.length ? 'medium' : output.confidence };
+    const finalOutput: ReviewOutput = { ...output, summary, findings: kept, confidence: unreviewed.length ? 'low' : output.confidence };
     const rendered = sanitize(renderReview(policy, meta, finalOutput, anchors, prior, override), redactor);
     // The reason leads the check summary, where the author looks first. Chat gets the short form: findings and the next step.
     const toPublish = toPending(rendered, job.headSha, boundBytes(redactor.apply(`${rendered.notApproved ? `${rendered.notApproved.why}\n\n` : ''}${finalOutput.summary}`), LIMITS.summary),

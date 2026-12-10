@@ -18,8 +18,11 @@ test('verdict follows policy mode; verifier can demote a blocking finding', () =
   assert.equal(decideVerdict(approve, []).verdict, 'approve');
   assert.equal(decideVerdict(rc, [f({ verified: { real: false, confidence: 0.9, reason: 'guarded upstream' } })]).verdict, 'comment', 'verifier-rejected blocker does not block');
   assert.equal(decideVerdict(comment, []).verdict, 'comment', 'comment mode never approves');
-  assert.equal(decideVerdict(approve, [], 'medium').verdict, 'comment', 'medium confidence never approves');
+  assert.equal(decideVerdict(approve, [], 'medium').verdict, 'approve', 'medium confidence approves when nothing blocks or holds');
+  assert.equal(decideVerdict(approve, [f({ severity: 'medium', blocking: false })], 'medium').verdict, 'comment', 'a P2 still holds at medium confidence');
   assert.equal(decideVerdict(rc, [f({})], 'medium').verdict, 'comment', 'medium confidence never requests changes');
+  assert.equal(decideVerdict(approve, [], 'low').verdict, 'comment', 'an incomplete review never approves');
+  assert.equal(decideVerdict(rc, [f({})], 'low').verdict, 'comment', 'an incomplete review never requests changes');
 });
 
 test('a medium-confidence review renders as comments only with the non-withdrawal notice', () => {
@@ -114,8 +117,12 @@ test('a comment-only review says why Falcon did not approve and what the author 
   assert.equal(held.notApproved?.title, 'Not approved: 1 finding to fix (1 P3)');
   assert.match(held.body, /\*\*Why Falcon did not approve:\*\* 1 finding \(1 P3\) is open\. A P2 or P3 finding holds Falcon's approval in this repository, and acknowledging a finding does not close it\. To merge: fix it and post the PR link again, or ask a Launch Engineering member to approve this commit\./);
   assert.match(held.comments[0]!.body, /\*\*Holds approval · P3\*\*/);
-  const unsure = renderReview(approve, meta, { ...base, confidence: 'medium', findings: [] }, anchors, new Map());
+  const unsure = renderReview(approve, meta, { ...base, confidence: 'medium', findings: [f({})] }, anchors, new Map());
   assert.match(unsure.notApproved!.why, /not sure enough.*To merge: ask a Launch Engineering member to approve this commit\./);
+  const incomplete = renderReview(approve, meta, { ...base, confidence: 'low', findings: [] }, anchors, new Map());
+  assert.equal(incomplete.notApproved?.title, 'Not approved: Falcon did not finish the review');
+  assert.match(incomplete.body, /Comments only \(incomplete review\)/);
+  assert.equal(renderReview(approve, meta, { ...base, confidence: 'medium', findings: [] }, anchors, new Map()).event, 'APPROVE', 'a question alone does not stop the merge');
   // A PR the pack keeps for a person: fixing findings never gets Falcon's approval, so the next step is a person.
   const person = renderReview(comment, meta, { ...base, findings: [p3] }, anchors, new Map());
   assert.equal(person.notApproved?.title, "Not approved: needs a person's approval");
@@ -137,7 +144,7 @@ test('the Chat brief lists what is open and the next step, and carries none of t
   const blocked = renderReview(approve, meta, { ...base, findings: [p3, f({})] }, anchors, new Map());
   assert.match(blocked.brief, /^• P1 · .*\n• P3 · web\/Ask\.tsx:57 — Form keeps the last person\n\nTo merge: fix them and post the PR link again\.$/, 'blocking first, then the rest');
   const unsure = renderReview(approve, meta, { ...base, confidence: 'medium', findings: [], questions: ['Does  the caller\nretry?'] }, anchors, new Map());
-  assert.equal(unsure.brief, 'No findings.\n\nQuestions for the author:\n• Does the caller retry?\n\nTo merge: ask a Launch Engineering member to approve this commit.');
+  assert.equal(unsure.brief, 'No findings.\n\nQuestions for the author:\n• Does the caller retry?', 'an approval still shows the open questions');
   const many = renderReview(approve, meta, { ...base, findings: Array.from({ length: 7 }, (_, i) => f({ id: `m${i}`, severity: 'medium', blocking: false, fingerprint: `m${i}` })) }, anchors, new Map());
   assert.match(many.brief, /(• P2 .*\n){5}• 2 more in the full review\n\nTo merge: fix them/);
 });
