@@ -12,6 +12,7 @@ import { governedBy, isGateFile } from './policy/gate.ts';
 import { minimatch } from './policy/glob.ts';
 import { applyPolicy, inScope, isTeamMember, loadPolicyFile, mergePolicies, overrideBy, parsePolicy } from './policy/load.ts';
 import { missingPlanSections } from './policy/plan.ts';
+import { sameLogin } from './policy/rotation.ts';
 import type { PolicyPack } from './policy/schema.ts';
 import { OctokitGitHub, type GitHubPort } from './publisher/github.ts';
 import { boundBytes, LIMITS, redactorFromEnv, type Redactor } from './publisher/redact.ts';
@@ -47,7 +48,12 @@ export interface JobOutcome {
   output?: ReviewOutput;
   usage?: Usage;
   reviewUrl?: string;
+  /** The team member Falcon asked to review, when it asked. */
+  reviewer?: string;
 }
+
+/** The Chat reply under the headline, and the person Falcon asked to review, if any. */
+const chatText = (p: PendingPublication, reviewer?: string) => `${p.chat ?? p.summary}${reviewer ? `\n\nReview requested from @${reviewer}.` : ''}`;
 
 /** Per-review limits: the policy's budgets, never above the operator's ceilings. */
 export function effectiveBudget(config: Config, policy: PolicyPack) {
@@ -78,10 +84,10 @@ export function secondsUntilNextUtcDay(now = new Date()): number {
 }
 
 /** Converts a rendered review into the durable form that publication retries and operator replay work from. */
-export function toPending(rendered: RenderedReview, headSha: string, summary: string, chat: string, baseSha?: string): PendingPublication {
+export function toPending(rendered: RenderedReview, headSha: string, summary: string, chat: string, baseSha?: string, reviewerPool?: string[]): PendingPublication {
   return {
     headSha, ...(baseSha ? { baseSha } : {}), event: rendered.event, body: rendered.body, comments: rendered.comments, checkConclusion: rendered.checkConclusion,
-    blockingCount: rendered.blocking.length, overridden: rendered.overridden, ...(rendered.notApproved ? { notApprovedTitle: rendered.notApproved.title } : {}), summary, chat, attempts: 0, renderedAt: new Date().toISOString(),
+    blockingCount: rendered.blocking.length, overridden: rendered.overridden, ...(rendered.notApproved ? { notApprovedTitle: rendered.notApproved.title } : {}), ...(reviewerPool ? { reviewerPool } : {}), summary, chat, attempts: 0, renderedAt: new Date().toISOString(),
   };
 }
 
@@ -136,7 +142,7 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
     if (pending) {
       checksEnabled = true;
       const outcome = await publish(pending, meta);
-      if (outcome.status === 'published') ctx.notify?.(job, { ...outcome, event: pending.event, summary: pending.chat ?? pending.summary, ...(pending.notApprovedTitle ? { title: pending.notApprovedTitle } : {}) });
+      if (outcome.status === 'published') ctx.notify?.(job, { ...outcome, event: pending.event, summary: chatText(pending, outcome.reviewer), ...(pending.notApprovedTitle ? { title: pending.notApprovedTitle } : {}) });
       return outcome;
     }
 
@@ -256,8 +262,11 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
     const finalOutput: ReviewOutput = { ...output, summary, findings: kept, confidence: unreviewed.length ? 'low' : output.confidence };
     const rendered = sanitize(renderReview(policy, meta, finalOutput, anchors, prior, override), redactor);
     // The reason leads the check summary, where the author looks first. Chat gets the short form: findings and the next step.
+    // Only a person can approve this PR, the author is on the team, and no other member approved this commit yet:
+    // name the team to pick a reviewer from.
+    const reviewerPool = rendered.notApproved?.needsPerson && policy.team.rotateReviewers && isTeamMember(policy, meta.author) && !override ? policy.team.members : undefined;
     const toPublish = toPending(rendered, job.headSha, boundBytes(redactor.apply(`${rendered.notApproved ? `${rendered.notApproved.why}\n\n` : ''}${finalOutput.summary}`), LIMITS.summary),
-      boundBytes(redactor.apply(`${lead}${rendered.brief}`), LIMITS.summary), meta.baseSha);
+      boundBytes(redactor.apply(`${lead}${rendered.brief}`), LIMITS.summary), meta.baseSha, reviewerPool);
     ctx.store.recordFindings(job, kept);
     ctx.store.savePending(job.id, toPublish);
     phase('render');
@@ -267,7 +276,7 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
       return { status: 'dry_run', rendered, output: finalOutput, usage };
     }
     const outcome = await publish(toPublish, meta);
-    if (outcome.status === 'published') ctx.notify?.(job, { ...outcome, event: toPublish.event, summary: toPublish.chat ?? toPublish.summary, ...(toPublish.notApprovedTitle ? { title: toPublish.notApprovedTitle } : {}) });
+    if (outcome.status === 'published') ctx.notify?.(job, { ...outcome, event: toPublish.event, summary: chatText(toPublish, outcome.reviewer), ...(toPublish.notApprovedTitle ? { title: toPublish.notApprovedTitle } : {}) });
     return { ...outcome, rendered, output: finalOutput, usage };
   } catch (error) {
     if (error instanceof Incomplete) return done('held', error.message, true);
@@ -326,7 +335,8 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
       metrics.reviewsPublished.inc({ repo: job.repo, event: pendingReview.event });
       metrics.reviewSeconds.observe((Date.now() - startedAt) / 1000, { repo: job.repo });
       log.info({ url: posted.htmlUrl, event: pendingReview.event, attempts: pendingReview.attempts + 1 }, 'review published');
-      return { status: 'published', reviewUrl: posted.htmlUrl };
+      const reviewer = pendingReview.reviewerPool ? await askReviewer(pendingReview.reviewerPool, fresh) : null;
+      return { status: 'published', reviewUrl: posted.htmlUrl, ...(reviewer ? { reviewer } : {}) };
     } catch (error) {
       const attempts = pendingReview.attempts + 1;
       ctx.store.savePending(job.id, { ...pendingReview, attempts });
@@ -337,6 +347,40 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
       }
       log.warn({ err: error, attempts }, 'publication failed; will retry');
       return defer(Math.min(300, 30 * attempts), `publication retry ${attempts}: ${(error as Error).message}`, 'publish_retry');
+    }
+  }
+
+  /**
+   * Asks the next team member in the rotation to review. Never the author or anyone with a commit on the PR. A member
+   * someone already asked keeps the request and no one else is asked, unless that member wrote the PR or has a commit
+   * on it. Best effort: a failure is logged and counted, and the published review stands.
+   */
+  async function askReviewer(pool: string[], pull: PullMeta): Promise<string | null> {
+    let login: string | null = null;
+    try {
+      const authors = [pull.author, ...(await github.commitAuthors(job.repo, job.number))];
+      const open = (pull.requestedReviewers ?? []).find((l) => pool.some(sameLogin(l)) && !authors.some(sameLogin(l)));
+      if (open) {
+        ctx.store.keepReviewer(job.repo, job.number, open);
+        ctx.store.event(job.id, 'reviewer_kept', { reviewer: open });
+        return open;
+      }
+      login = ctx.store.pickReviewer(job.repo, job.number, pool, authors);
+      if (!login) {
+        log.info('no team member can review this PR');
+        ctx.store.event(job.id, 'reviewer_none', {});
+        return null;
+      }
+      await github.requestReviewer(job.repo, job.number, login);
+      ctx.store.event(job.id, 'reviewer_requested', { reviewer: login });
+      log.info({ reviewer: login }, 'review requested');
+      return login;
+    } catch (error) {
+      metrics.errors.inc({ component: 'reviewer_request' });
+      log.warn({ err: error, reviewer: login }, 'could not request a reviewer');
+      // The review is already published: an error out of here reaches publish()'s retry, which posts it again.
+      try { ctx.store.event(job.id, 'reviewer_request_failed', { reviewer: login, status: (error as { status?: number }).status ?? null }); } catch { /* logged above */ }
+      return null;
     }
   }
 

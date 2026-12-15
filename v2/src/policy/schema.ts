@@ -71,6 +71,8 @@ export const PolicyPackSchema = z.object({
   team: z.object({
     /** GitHub logins of the owning team; everyone else is an outsider. */
     members: z.array(z.string().trim().transform((s) => s.replace(/^@/, '')).pipe(z.string().min(1))).default([]),
+    /** Ask the next member in `members` to review when a member's PR needs a person's approval. Off by default. */
+    rotateReviewers: z.boolean().default(false),
   }).prefault({}),
   outsiders: z.object({
     /** Ask outside contributors to explain the problem and plan in the PR description. */

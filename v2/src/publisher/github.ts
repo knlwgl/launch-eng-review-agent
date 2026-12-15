@@ -25,6 +25,10 @@ export interface GitHubPort {
   /** Completes the check run started earlier, or creates a completed one when none exists. */
   completeCheckRun(repo: string, headSha: string, id: number | null, conclusion: CheckConclusion, title: string, summary: string, detailsUrl: string | null): Promise<number | null>;
   fileAtRef(repo: string, ref: string, path: string): Promise<string | null>;
+  /** Logins of the GitHub accounts that wrote the PR's commits. A commit whose email maps to no account adds none. */
+  commitAuthors(repo: string, number: number): Promise<string[]>;
+  /** Asks one person to review the PR. */
+  requestReviewer(repo: string, number: number, login: string): Promise<void>;
 }
 
 const split = (repo: string) => { const [owner, name] = repo.split('/'); if (!owner || !name) throw new Error('repo must be owner/name'); return { owner, repo: name }; };
@@ -43,8 +47,17 @@ export class OctokitGitHub implements GitHubPort {
       repo, number, title: data.title, body: data.body ?? '', author: data.user?.login ?? 'unknown', authorType: data.user?.type ?? 'User',
       draft: Boolean(data.draft), state: data.state as 'open' | 'closed', merged: Boolean(data.merged_at), headSha: data.head.sha, baseSha: data.base.sha,
       baseRef: data.base.ref, defaultBranch: data.base.repo.default_branch, headRef: data.head.ref, changedFiles: data.changed_files, additions: data.additions, deletions: data.deletions,
-      labels: data.labels.map((l) => l.name), htmlUrl: data.html_url, cloneUrl: data.base.repo.clone_url,
+      labels: data.labels.map((l) => l.name), requestedReviewers: (data.requested_reviewers ?? []).map((u) => u.login), htmlUrl: data.html_url, cloneUrl: data.base.repo.clone_url,
     };
+  }
+
+  async commitAuthors(repo: string, number: number) {
+    const commits = await this.octokit.paginate(this.octokit.pulls.listCommits, { ...split(repo), pull_number: number, per_page: 100 });
+    return [...new Set(commits.flatMap((c) => (c.author?.login ? [c.author.login] : [])))];
+  }
+
+  async requestReviewer(repo: string, number: number, login: string) {
+    await this.octokit.pulls.requestReviewers({ ...split(repo), pull_number: number, reviewers: [login] });
   }
 
   async ci(repo: string, sha: string, stalledAfterMs = Infinity): Promise<CiState> {
