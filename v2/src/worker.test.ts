@@ -66,6 +66,11 @@ class FakeGitHub implements GitHubPort {
   async startCheckRun() { const id = this.nextCheckId++; this.checks.push({ status: 'in_progress', id }); return id; }
   async completeCheckRun(_r: string, _h: string, id: number | null, conclusion: CheckConclusion, title: string) { if (this.checkDelayMs) await new Promise((r) => setTimeout(r, this.checkDelayMs)); this.checks.push({ status: 'completed', conclusion, title, id }); return id ?? this.nextCheckId++; }
   async fileAtRef() { return null; }
+  requested: string[] = [];
+  commitLogins: string[] = [];
+  requestError: Error | null = null;
+  async commitAuthors() { return this.commitLogins; }
+  async requestReviewer(_r: string, _n: number, login: string) { if (this.requestError) throw this.requestError; this.requested.push(login); }
 }
 
 const auth = { mode: 'token' as const, octokitFor: async () => { throw new Error('unused'); }, gitTokenFor: async () => 'tok', botLogin: async () => 'falcon[bot]', installationIdFor: async () => null };
@@ -324,9 +329,10 @@ function scriptedReviewer(out: Partial<ReviewOutput> & { severities?: Array<'cri
   };
 }
 
-async function runJob(f: { root: string }, github: FakeGitHub, reviewer: Reviewer, dryRun = false) {
+/** `told` collects what `notify` was given, in order. */
+async function runJob(f: { root: string }, github: FakeGitHub, reviewer: Reviewer, dryRun = false, told: Array<{ summary?: string }> = []) {
   const store = new Store(':memory:');
-  const ctx: WorkerContext = { config: configFor(f.root), store, auth, anthropic: {} as Anthropic, reviewer, log, dryRun, githubFor: async () => github };
+  const ctx: WorkerContext = { config: configFor(f.root), store, auth, anthropic: {} as Anthropic, reviewer, log, dryRun, githubFor: async () => github, notify: (_job, o) => { told.push(o); } };
   const { job } = store.enqueue({ repo: 'acme/demo', number: 3, headSha: github.meta.headSha, baseSha: github.meta.baseSha, baseRef: github.meta.baseRef, trigger: 'manual', receivedAt: 'now' });
   const outcome = await processJob(ctx, store.claim('t', 60, { perRepo: 1, global: 1 })!, 't');
   return { outcome, store, job };
@@ -416,6 +422,18 @@ test('approve mode: a PR that touches a commentOnly path only comments', async (
   const other = new FakeGitHub(meta(free.origin, free.headSha, free.baseSha));
   await runJob(free, other, scriptedReviewer());
   assert.equal(other.posted[0]?.event, 'APPROVE');
+});
+
+test('rotation: a member PR that only a person can approve carries the reviewer pool when the pack turns it on', async () => {
+  const pack = (team: string) => `version: 1\nname: repo\nverdict: { mode: approve, commentOnly: ["**/*.py"] }\nteam: ${team}\n`;
+  const pool = async (team: string, author = 'ann') => {
+    const f = approveFixture(pack(team));
+    const { store, job } = await runJob(f, new FakeGitHub(meta(f.origin, f.headSha, f.baseSha, { author })), scriptedReviewer(), true);
+    return store.pending(store.job(job.id)!)?.reviewerPool;
+  };
+  assert.deepEqual(await pool('{ members: [ann, lee], rotateReviewers: true }'), ['ann', 'lee']);
+  assert.equal(await pool('{ members: [ann, lee] }'), undefined, 'the switch is off by default');
+  assert.equal(await pool('{ members: [ann, lee], rotateReviewers: true }', 'zed'), undefined, 'an outsider is not rotated');
 });
 
 test('approve mode: a PR that edits CODEOWNERS only comments', async () => {
@@ -713,4 +731,110 @@ test('past the round limit, a rebase of the same change is approved and any othe
   assert.equal(changed.outcome.status, 'skipped');
   assert.match(changed.outcome.reason ?? '', /used its \d+ manual review rounds/);
   assert.equal(changed.posted, undefined, 'nothing posted on GitHub');
+});
+
+const rotationPack = (team: string, glob = '**/*.py') => `version: 1\nname: repo\nverdict: { mode: approve, commentOnly: ["${glob}"] }\nteam: ${team}\n`;
+const ROTATING = '{ members: [ann, lee, eve], rotateReviewers: true }';
+/** Runs one job on a repository with the given pack; `tweak` sets up the fake GitHub before the run. */
+async function rotationRun(team: string, o: { tweak?: (g: FakeGitHub) => void; over?: Partial<PullMeta>; dryRun?: boolean; glob?: string } = {}) {
+  const f = approveFixture(rotationPack(team, o.glob));
+  const github = new FakeGitHub(meta(f.origin, f.headSha, f.baseSha, o.over));
+  o.tweak?.(github);
+  const told: Array<{ summary?: string }> = [];
+  const run = await runJob(f, github, scriptedReviewer(), o.dryRun ?? false, told);
+  return { github, told, ...run };
+}
+const events = (store: Store, jobId: string, kind: string) => (store.db.prepare('select data from events where job_id=? and kind=?').all(jobId, kind) as Array<{ data: string }>).map((e) => JSON.parse(e.data));
+const named = (told: Array<{ summary?: string }>) => told.some((o) => o.summary?.includes('Review requested'));
+
+test('rotation: the next member is asked after the review posts and named in the Chat reply', async () => {
+  const r = await rotationRun(ROTATING);
+  assert.deepEqual(r.github.requested, ['lee']);
+  assert.ok(r.told.at(-1)?.summary?.endsWith('Review requested from @lee.'));
+  assert.deepEqual(events(r.store, r.job.id, 'reviewer_requested'), [{ reviewer: 'lee' }]);
+});
+
+test('rotation: a member with a commit on the PR is skipped, whatever the case', async () => {
+  assert.deepEqual((await rotationRun(ROTATING, { tweak: (g) => { g.commitLogins = ['LEE']; } })).github.requested, ['eve']);
+});
+
+test('rotation: nobody is asked when the pack leaves rotateReviewers off', async () => {
+  const r = await rotationRun('{ members: [ann, lee, eve] }');
+  assert.deepEqual(r.github.requested, []);
+  assert.ok(!named(r.told));
+});
+
+test('rotation: nobody is asked for a PR by an outsider', async () => {
+  assert.deepEqual((await rotationRun(ROTATING, { over: { author: 'zed' } })).github.requested, []);
+});
+
+test('rotation: a failed request leaves the published review and says nothing about a reviewer', async () => {
+  const r = await rotationRun(ROTATING, { tweak: (g) => { g.requestError = new Error('boom'); } });
+  assert.equal(r.outcome.status, 'published');
+  assert.equal(r.github.posted.length, 1);
+  assert.deepEqual(r.github.requested, []);
+  assert.ok(!named(r.told));
+  assert.deepEqual(events(r.store, r.job.id, 'reviewer_request_failed'), [{ reviewer: 'lee', status: null }]);
+});
+
+test('rotation: a store error while recording a failed request still leaves one published review', async () => {
+  const original = Store.prototype.event;
+  Store.prototype.event = function (this: Store, jobId: string | null, kind: string, data: unknown) {
+    if (kind === 'reviewer_request_failed') throw new Error('disk full');
+    return original.call(this, jobId, kind, data);
+  };
+  try {
+    const r = await rotationRun(ROTATING, { tweak: (g) => { g.requestError = new Error('boom'); } });
+    assert.equal(r.outcome.status, 'published');
+    assert.equal(r.github.posted.length, 1);
+  } finally { Store.prototype.event = original; }
+});
+
+test('rotation: a member already approved this commit, so nobody is asked', async () => {
+  const r = await rotationRun(ROTATING, { tweak: (g) => { g.approversByHead.set(g.meta.headSha, ['eve']); } });
+  assert.equal(r.outcome.status, 'published');
+  assert.deepEqual(r.github.requested, []);
+  assert.ok(!named(r.told));
+});
+
+test('rotation: an approval needs no person, so nobody is asked', async () => {
+  assert.deepEqual((await rotationRun(ROTATING, { glob: '**/infra/**' })).github.requested, []);
+});
+
+test('rotation: a dry run asks nobody and does not move the rotation', async () => {
+  const r = await rotationRun(ROTATING, { dryRun: true });
+  assert.deepEqual(r.github.requested, []);
+  assert.equal(r.store.cursor('reviewer-last:acme/demo'), null);
+});
+
+test('rotation: a member already asked keeps the request and is named', async () => {
+  const r = await rotationRun(ROTATING, { over: { requestedReviewers: ['eve'] } });
+  assert.deepEqual(r.github.requested, []);
+  assert.ok(r.told.at(-1)?.summary?.endsWith('Review requested from @eve.'));
+  assert.deepEqual(events(r.store, r.job.id, 'reviewer_kept'), [{ reviewer: 'eve' }]);
+  assert.equal(r.store.cursor('reviewer:acme/demo#3'), 'eve');
+});
+
+test('rotation: an open request from a member with a commit on the PR is not kept', async () => {
+  const r = await rotationRun(ROTATING, { over: { requestedReviewers: ['eve'] }, tweak: (g) => { g.commitLogins = ['EVE']; } });
+  assert.deepEqual(r.github.requested, ['lee']);
+  assert.ok(r.told.at(-1)?.summary?.endsWith('Review requested from @lee.'));
+});
+
+test('rotation: a failed publication asks nobody, and the retry asks once', async () => {
+  const f = approveFixture(rotationPack(ROTATING));
+  const store = new Store(':memory:');
+  const github = new FakeGitHub(meta(f.origin, f.headSha, f.baseSha));
+  github.failPostsRemaining = 1;
+  const told: Array<{ summary?: string }> = [];
+  const ctx: WorkerContext = { config: configFor(f.root), store, auth, anthropic: {} as Anthropic, reviewer: scriptedReviewer(), log, dryRun: false, githubFor: async () => github, notify: (_job, o) => { told.push(o); } };
+  store.enqueue({ repo: 'acme/demo', number: 3, headSha: f.headSha, baseSha: f.baseSha, baseRef: 'main', trigger: 'manual', receivedAt: 'now' });
+  const first = await processJob(ctx, store.claim('t', 60, { perRepo: 1, global: 1 })!, 't');
+  assert.equal(first.status, 'deferred');
+  assert.deepEqual(github.requested, []);
+  assert.equal(store.cursor('reviewer-last:acme/demo'), null);
+  const second = await processJob(ctx, store.claim('t2', 60, { perRepo: 1, global: 1 }, Date.now() / 1000 + 600)!, 't2');
+  assert.equal(second.status, 'published');
+  assert.deepEqual(github.requested, ['lee']);
+  assert.ok(told.at(-1)?.summary?.endsWith('Review requested from @lee.'));
 });

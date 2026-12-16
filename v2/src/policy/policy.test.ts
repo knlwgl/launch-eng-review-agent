@@ -91,6 +91,7 @@ test('team membership is case-insensitive; outsiders need no plan by default', (
   const d = parsePolicy('version: 1\nname: d', 'd');
   assert.equal(d.outsiders.requirePlan, false);
   assert.deepEqual(d.team.members, []);
+  assert.equal(d.team.rotateReviewers, false);
 });
 
 test('only a team member who is not the author can override', () => {

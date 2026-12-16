@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { dirname } from 'node:path';
 import type { ChatRequest, Finding, FindingOutcome, GateObservation, Job, JobStatus, Lesson, PendingPublication, ReviewRequest, ReviewStep, Usage } from '../types.ts';
+import { nextReviewer, sameLogin } from '../policy/rotation.ts';
 
 const SCHEMA = `
 pragma journal_mode = WAL;
@@ -419,6 +420,32 @@ export class Store {
     return row?.value ?? null;
   }
   setCursor(key: string, value: string): void { this.db.prepare('insert or replace into cursors(key,value) values(?,?)').run(key, value); }
+
+  /** Records `login` as the person reviewing this PR, without moving the repository's rotation. */
+  keepReviewer(repo: string, number: number, login: string): void { this.setCursor(`reviewer:${repo}#${number}`, login); }
+
+  /**
+   * The person Falcon asks to review a PR. The person it asked before on this PR, while they are still a member and not
+   * excluded; otherwise the next member in the repository's rotation. One transaction: jobs run in separate processes,
+   * and two of them must not take the same turn. Null when nobody is eligible.
+   */
+  pickReviewer(repo: string, number: number, members: string[], exclude: string[]): string | null {
+    const prKey = `reviewer:${repo}#${number}`;
+    const lastKey = `reviewer-last:${repo}`;
+    const same = sameLogin;
+    this.db.prepare('begin immediate').run();
+    try {
+      const sticky = this.cursor(prKey);
+      if (sticky && members.some(same(sticky)) && !exclude.some(same(sticky))) { this.db.exec('commit'); return sticky; }
+      const next = nextReviewer(members, exclude, this.cursor(lastKey));
+      if (next) { this.setCursor(prKey, next); this.setCursor(lastKey, next); }
+      this.db.exec('commit');
+      return next;
+    } catch (error) {
+      this.db.exec('rollback');
+      throw error;
+    }
+  }
 
   counts(): Record<string, number> {
     const rows = this.db.prepare('select status, count(*) as n from jobs group by status').all() as Array<{ status: string; n: number }>;

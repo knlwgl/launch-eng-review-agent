@@ -16,8 +16,8 @@ export interface RenderedReview {
   blocking: Finding[];
   /** A team member's approval lifted blocking findings. */
   overridden: boolean;
-  /** Why a comment-only review is not an approval, and what the author does next. Null on an approval, a change request or an override. */
-  notApproved: { title: string; why: string; next: string } | null;
+  /** Why a comment-only review is not an approval, and what the author does next. Null on an approval, a change request or an override. `needsPerson` is true when no fix by the author can get Falcon's approval, only a person's. */
+  notApproved: { title: string; why: string; next: string; needsPerson: boolean } | null;
   /** The Chat reply under the headline: what is open and the next step. The reviewer's own prose stays in the full review. */
   brief: string;
 }
@@ -120,7 +120,7 @@ export function renderReview(policy: PolicyPack, meta: PullMeta, output: ReviewO
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const LATE = 'found after the first review, on a line that has not changed since the last reviewed commit. Falcon shows a late finding and does not hold the approval for it. Fix it here or in a follow-up.';
 /** One cause, the first that applies, in the order decideVerdict tests them; then the step that gets the PR merged. */
-function whyNotApproved(policy: PolicyPack, output: ReviewOutput, blocking: number, unsettled: number): { title: string; why: string; next: string } {
+function whyNotApproved(policy: PolicyPack, output: ReviewOutput, blocking: number, unsettled: number): { title: string; why: string; next: string; needsPerson: boolean } {
   const held = output.findings.filter((f) => holds(policy, f));
   const person = 'ask a Launch Engineering member to approve this commit';
   // In comment mode Falcon never approves this PR, so a fix and a new request do not help: only a person does.
@@ -134,7 +134,7 @@ function whyNotApproved(policy: PolicyPack, output: ReviewOutput, blocking: numb
     : unsettled ? [`${plural(unsettled, 'serious finding')} not confirmed; a person decides`, `${plural(unsettled, 'finding')} of blocking severity ${unsettled === 1 ? 'is' : 'are'} open but not confirmed as a blocker, so a person decides.`, person]
     : held.length && policy.verdict.mode !== 'comment' ? [`${plural(held.length, 'finding')} to fix (${countBy(held)})`, `${plural(held.length, 'finding')} (${countBy(held)}) ${held.length === 1 ? 'is' : 'are'} open. A ${ranks} finding holds Falcon's approval in this repository, and acknowledging a finding does not close it.`, fix(held.length)]
     : ["needs a person's approval", `this repository keeps this PR for a person's approval, so Falcon only comments${held.length ? `; ${plural(held.length, 'finding')} (${countBy(held)}) ${held.length === 1 ? 'is' : 'are'} also open` : ''}.`, person];
-  return { title: `Not approved: ${title}`, why: `${cause[0]!.toUpperCase()}${cause.slice(1)} To merge: ${next}.`, next };
+  return { title: `Not approved: ${title}`, why: `${cause[0]!.toUpperCase()}${cause.slice(1)} To merge: ${next}.`, next, needsPerson: next === person };
 }
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();

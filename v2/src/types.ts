@@ -40,6 +40,8 @@ export interface PullMeta {
   additions: number;
   deletions: number;
   labels: string[];
+  /** Logins with an open review request on the PR. Absent where the caller did not read them. */
+  requestedReviewers?: string[];
   htmlUrl: string;
   cloneUrl: string;
 }
@@ -176,6 +178,8 @@ export interface PendingPublication {
   overridden?: boolean;
   /** The check run's title for a comment-only review: why it is not an approval. Absent on older reviews and on other verdicts. */
   notApprovedTitle?: string;
+  /** Team members to pick a reviewer from after the review posts. Set only when no author fix can get Falcon's approval, the pack turns rotation on, and the author is a member. Absent on older reviews. */
+  reviewerPool?: string[];
   summary: string;
   /** The Chat reply under the headline. Absent on reviews rendered before this field existed; the summary stands in. */
   chat?: string;

@@ -132,6 +132,17 @@ test('a comment-only review says why Falcon did not approve and what the author 
   assert.equal(renderReview(approve, meta, { ...base, findings: [] }, anchors, new Map()).notApproved, null, 'an approval needs no reason');
 });
 
+test('needsPerson is true only when no fix by the author can get Falcon\'s approval', () => {
+  const approve = parsePolicy('version: 1\nname: a\nverdict: { mode: approve }', 'a');
+  const comment = parsePolicy('version: 1\nname: c\nverdict: { mode: comment }', 'c');
+  const base = { summary: 's', confidence: 'high' as const, reviewedFiles: ['h.py'], lenses: ['correctness'], questions: [] };
+  assert.equal(renderReview(approve, meta, { ...base, confidence: 'low', findings: [] }, anchors, new Map()).notApproved?.needsPerson, true, 'a low-confidence review');
+  assert.equal(renderReview(comment, meta, { ...base, findings: [] }, anchors, new Map()).notApproved?.needsPerson, true, 'a clean review in comment mode');
+  assert.equal(renderReview(comment, meta, { ...base, findings: [f({})] }, anchors, new Map()).notApproved?.needsPerson, true, 'a blocker in comment mode');
+  assert.equal(renderReview(approve, meta, { ...base, findings: [f({ severity: 'medium', blocking: false })] }, anchors, new Map()).notApproved?.needsPerson, false, 'the author can fix a P2 that holds the approval');
+  assert.equal(renderReview(approve, meta, { ...base, findings: [f({})] }, anchors, new Map()).notApproved, null, 'a high-confidence blocker in approve mode is a change request, with no notApproved');
+});
+
 test('the Chat brief lists what is open and the next step, and carries none of the reviewer prose', () => {
   const approve = parsePolicy('version: 1\nname: a\nverdict: { mode: approve }', 'a');
   const base = { summary: 'I found one small problem and nothing that blocks the merge.', confidence: 'high' as const, reviewedFiles: ['h.py'], lenses: ['correctness'], questions: [] };

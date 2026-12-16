@@ -132,3 +132,27 @@ test('lastReview returns the base branch of the reviewed job', () => {
   store.recordReview(job.id, { githubReviewId: 1, checkRunId: null, event: 'APPROVE', marker: 'm' });
   assert.equal(store.lastReview('acme/demo', 1, '')?.baseRef, 'feat-a');
 });
+
+test('keepReviewer pins a PR to its reviewer without moving the rotation', () => {
+  const store = new Store(':memory:');
+  const team = ['alice', 'Bob', 'carol'];
+  store.keepReviewer('acme/demo', 5, 'carol');
+  assert.equal(store.pickReviewer('acme/demo', 5, team, ['bob']), 'carol');
+  assert.equal(store.cursor('reviewer-last:acme/demo'), null);
+});
+
+test('pickReviewer keeps one person per PR and rotates across PRs', () => {
+  const store = new Store(':memory:');
+  const team = ['alice', 'Bob', 'carol', 'dave'];
+  assert.equal(store.pickReviewer('acme/demo', 1, team, ['bob']), 'alice');
+  // A later round of the same PR keeps the same person and does not move the rotation.
+  assert.equal(store.pickReviewer('acme/demo', 1, team, ['bob']), 'alice');
+  assert.equal(store.pickReviewer('acme/demo', 2, team, ['carol']), 'Bob');
+  // alice pushed a commit to PR 1: she is excluded now, so PR 1 gets the next turn.
+  assert.equal(store.pickReviewer('acme/demo', 1, team, ['bob', 'ALICE']), 'carol');
+  // carol left the team: PR 1 is not sticky any more, and the rotation's last pick (carol) is gone, so the walk starts at the top.
+  assert.equal(store.pickReviewer('acme/demo', 1, ['alice', 'Bob', 'dave'], ['bob']), 'alice');
+  // Another repository has its own rotation.
+  assert.equal(store.pickReviewer('acme/other', 1, team, []), 'alice');
+  assert.equal(store.pickReviewer('acme/demo', 3, team, team), null);
+});
