@@ -180,6 +180,8 @@ export interface PendingPublication {
   notApprovedTitle?: string;
   /** Team members to pick a reviewer from after the review posts. Set only when no author fix can get Falcon's approval, the pack turns rotation on, and the author is a member. Absent on older reviews. */
   reviewerPool?: string[];
+  /** The pack's Chat IDs by login, kept with the pool so a replayed publication can mention the reviewer. */
+  reviewerChatIds?: Record<string, unknown>;
   summary: string;
   /** The Chat reply under the headline. Absent on reviews rendered before this field existed; the summary stands in. */
   chat?: string;

@@ -52,8 +52,14 @@ export interface JobOutcome {
   reviewer?: string;
 }
 
+/** The reviewer as a Chat mention when the pack has a valid Chat ID for them, else as @login. */
+function mention(p: PendingPublication, login: string): string {
+  const id = Object.entries(p.reviewerChatIds ?? {}).find(([l]) => sameLogin(l)(login))?.[1];
+  return typeof id === 'string' && /^users\/\d+$/.test(id) ? `<${id}>` : `@${login}`;
+}
+
 /** The Chat reply under the headline, and the person Falcon asked to review, if any. */
-const chatText = (p: PendingPublication, reviewer?: string) => `${p.chat ?? p.summary}${reviewer ? `\n\nReview requested from @${reviewer}.` : ''}`;
+const chatText = (p: PendingPublication, reviewer?: string) => `${p.chat ?? p.summary}${reviewer ? `\n\nReview requested from ${mention(p, reviewer)}.` : ''}`;
 
 /** Per-review limits: the policy's budgets, never above the operator's ceilings. */
 export function effectiveBudget(config: Config, policy: PolicyPack) {
@@ -84,10 +90,10 @@ export function secondsUntilNextUtcDay(now = new Date()): number {
 }
 
 /** Converts a rendered review into the durable form that publication retries and operator replay work from. */
-export function toPending(rendered: RenderedReview, headSha: string, summary: string, chat: string, baseSha?: string, reviewerPool?: string[]): PendingPublication {
+export function toPending(rendered: RenderedReview, headSha: string, summary: string, chat: string, baseSha?: string, rotation?: Pick<PendingPublication, 'reviewerPool' | 'reviewerChatIds'>): PendingPublication {
   return {
     headSha, ...(baseSha ? { baseSha } : {}), event: rendered.event, body: rendered.body, comments: rendered.comments, checkConclusion: rendered.checkConclusion,
-    blockingCount: rendered.blocking.length, overridden: rendered.overridden, ...(rendered.notApproved ? { notApprovedTitle: rendered.notApproved.title } : {}), ...(reviewerPool ? { reviewerPool } : {}), summary, chat, attempts: 0, renderedAt: new Date().toISOString(),
+    blockingCount: rendered.blocking.length, overridden: rendered.overridden, ...(rendered.notApproved ? { notApprovedTitle: rendered.notApproved.title } : {}), ...rotation, summary, chat, attempts: 0, renderedAt: new Date().toISOString(),
   };
 }
 
@@ -263,10 +269,12 @@ export async function processJob(ctx: WorkerContext, job: Job, owner: string): P
     const rendered = sanitize(renderReview(policy, meta, finalOutput, anchors, prior, override), redactor);
     // The reason leads the check summary, where the author looks first. Chat gets the short form: findings and the next step.
     // Only a person can approve this PR, the author is on the team, and no other member approved this commit yet:
-    // name the team to pick a reviewer from.
-    const reviewerPool = rendered.notApproved?.needsPerson && policy.team.rotateReviewers && isTeamMember(policy, meta.author) && !override ? policy.team.members : undefined;
+    // name the members in rotation to pick a reviewer from.
+    const rotation = rendered.notApproved?.needsPerson && policy.team.rotateReviewers && isTeamMember(policy, meta.author) && !override
+      ? { reviewerPool: policy.team.members.filter((m) => !policy.team.outOfRotation.some(sameLogin(m))), reviewerChatIds: policy.team.chatIds }
+      : undefined;
     const toPublish = toPending(rendered, job.headSha, boundBytes(redactor.apply(`${rendered.notApproved ? `${rendered.notApproved.why}\n\n` : ''}${finalOutput.summary}`), LIMITS.summary),
-      boundBytes(redactor.apply(`${lead}${rendered.brief}`), LIMITS.summary), meta.baseSha, reviewerPool);
+      boundBytes(redactor.apply(`${lead}${rendered.brief}`), LIMITS.summary), meta.baseSha, rotation);
     ctx.store.recordFindings(job, kept);
     ctx.store.savePending(job.id, toPublish);
     phase('render');

@@ -92,6 +92,8 @@ test('team membership is case-insensitive; outsiders need no plan by default', (
   assert.equal(d.outsiders.requirePlan, false);
   assert.deepEqual(d.team.members, []);
   assert.equal(d.team.rotateReviewers, false);
+  assert.deepEqual(d.team.outOfRotation, []);
+  assert.deepEqual(d.team.chatIds, {});
 });
 
 test('only a team member who is not the author can override', () => {
