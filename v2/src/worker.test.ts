@@ -821,8 +821,24 @@ test('rotation: an open request from a member with a commit on the PR is not kep
   assert.ok(r.told.at(-1)?.summary?.endsWith('Review requested from @lee.'));
 });
 
-test('rotation: a failed publication asks nobody, and the retry asks once', async () => {
-  const f = approveFixture(rotationPack(ROTATING));
+test('rotation: a member out of rotation is never asked, yet stays a member', async () => {
+  const out = '{ members: [ann, lee, eve], rotateReviewers: true, outOfRotation: ["@LEE"] }';
+  assert.deepEqual((await rotationRun(out)).github.requested, ['eve']);
+  assert.deepEqual((await rotationRun(out, { over: { requestedReviewers: ['lee'] } })).github.requested, ['eve'], 'their open request is not kept');
+  assert.deepEqual((await rotationRun(out, { over: { author: 'lee' } })).github.requested, ['ann'], 'their own PR still gets a reviewer');
+});
+
+test('rotation: the Chat reply mentions the reviewer by Chat ID, else names the login', async () => {
+  const team = (ids: string) => `{ members: [ann, lee, eve], rotateReviewers: true, chatIds: ${ids} }`;
+  assert.ok((await rotationRun(team('{ LEE: users/111 }'))).told.at(-1)?.summary?.endsWith('Review requested from <users/111>.'));
+  assert.ok((await rotationRun(team('{ lee: "lee@example.com" }'))).told.at(-1)?.summary?.endsWith('Review requested from @lee.'), 'malformed ID');
+  assert.ok((await rotationRun(team('{ lee: 123, eve: }'))).told.at(-1)?.summary?.endsWith('Review requested from @lee.'), 'a non-string ID does not stop the review');
+  assert.ok((await rotationRun(team('[lee]'))).told.at(-1)?.summary?.endsWith('Review requested from @lee.'), 'a list in place of a map does not stop the review');
+  assert.ok((await rotationRun(team('{ eve: users/222 }'))).told.at(-1)?.summary?.endsWith('Review requested from @lee.'), 'no ID');
+});
+
+test('rotation: a failed publication asks nobody, and the retry asks once and mentions them', async () => {
+  const f = approveFixture(rotationPack('{ members: [ann, lee, eve], rotateReviewers: true, chatIds: { lee: users/111 } }'));
   const store = new Store(':memory:');
   const github = new FakeGitHub(meta(f.origin, f.headSha, f.baseSha));
   github.failPostsRemaining = 1;
@@ -836,5 +852,5 @@ test('rotation: a failed publication asks nobody, and the retry asks once', asyn
   const second = await processJob(ctx, store.claim('t2', 60, { perRepo: 1, global: 1 }, Date.now() / 1000 + 600)!, 't2');
   assert.equal(second.status, 'published');
   assert.deepEqual(github.requested, ['lee']);
-  assert.ok(told.at(-1)?.summary?.endsWith('Review requested from @lee.'));
+  assert.ok(told.at(-1)?.summary?.endsWith('Review requested from <users/111>.'), 'the replay keeps the Chat ID');
 });

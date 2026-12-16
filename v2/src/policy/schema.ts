@@ -2,6 +2,8 @@ import { z } from 'zod/v4';
 
 const severity = z.enum(['critical', 'high', 'medium', 'low', 'info']);
 const glob = z.string().min(1);
+/** A GitHub login; a leading @ is dropped. */
+const login = z.string().trim().transform((s) => s.replace(/^@/, '')).pipe(z.string().min(1));
 
 /** One reviewable expectation. Prose guidance is applied by the model; severity, paths and suppressions are enforced by the host. */
 export const RuleSchema = z.object({
@@ -70,9 +72,14 @@ export const PolicyPackSchema = z.object({
   suppressions: z.array(z.object({ rule: z.string(), paths: z.array(glob).default(['**']), reason: z.string().min(1) })).default([]),
   team: z.object({
     /** GitHub logins of the owning team; everyone else is an outsider. */
-    members: z.array(z.string().trim().transform((s) => s.replace(/^@/, '')).pipe(z.string().min(1))).default([]),
+    members: z.array(login).default([]),
     /** Ask the next member in `members` to review when a member's PR needs a person's approval. Off by default. */
     rotateReviewers: z.boolean().default(false),
+    /** Members the rotation never asks. They stay members: their approvals count and their own PRs still get a reviewer. */
+    outOfRotation: z.array(login).default([]),
+    /** Google Chat user IDs (users/123) by GitHub login, so the Chat reply mentions the reviewer. Without a valid ID, it names the login. */
+    // A mistake here costs a mention, never the review: any value parses, and a bad map counts as empty.
+    chatIds: z.record(z.string(), z.unknown()).default({}).catch({}),
   }).prefault({}),
   outsiders: z.object({
     /** Ask outside contributors to explain the problem and plan in the PR description. */
