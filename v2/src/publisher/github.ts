@@ -13,7 +13,8 @@ export const GATE_NAME = 'Merge gate';
 export interface GitHubPort {
   pull(repo: string, number: number): Promise<PullMeta>;
   /** `stalledAfterMs`: a check pending for longer than this is stalled, not running, and holds nothing up. */
-  ci(repo: string, sha: string, stalledAfterMs?: number): Promise<CiState>;
+  /** `failing`: names of the failed checks, so a held review says which one. */
+  ci(repo: string, sha: string, stalledAfterMs?: number): Promise<{ state: CiState; failing: string[] }>;
   /** Reviews already posted by this engine at the given head (identified by marker). */
   ownReviews(repo: string, number: number, headSha: string): Promise<Array<{ id: number; htmlUrl: string }>>;
   /** Logins whose latest review on exactly this head is an approval. */
@@ -34,7 +35,8 @@ export interface GitHubPort {
 const split = (repo: string) => { const [owner, name] = repo.split('/'); if (!owner || !name) throw new Error('repo must be owner/name'); return { owner, repo: name }; };
 const status = (error: unknown) => (error as { status?: number }).status;
 
-const ADVISORY_CHECKS = new Set(['silent fleet review']);
+// Fleet is an advisory reviewer: known by who posts it (rokt-fleet[bot], app rokt-fleet), with its name as a fallback, so a rename never makes it CI.
+const advisory = (name: string, poster: string | undefined) => /fleet review/i.test(name) || /^rokt-fleet/.test(poster ?? '');
 
 export class OctokitGitHub implements GitHubPort {
   private readonly octokit: Octokit;
@@ -60,23 +62,29 @@ export class OctokitGitHub implements GitHubPort {
     await this.octokit.pulls.requestReviewers({ ...split(repo), pull_number: number, reviewers: [login] });
   }
 
-  async ci(repo: string, sha: string, stalledAfterMs = Infinity): Promise<CiState> {
+  async ci(repo: string, sha: string, stalledAfterMs = Infinity) {
     const r = split(repo);
-    const [combined, checks] = await Promise.all([
-      this.octokit.repos.getCombinedStatusForRef({ ...r, ref: sha }),
+    // The combined status omits who posted each status, so read the raw list (newest first) and keep the latest per context.
+    const [all, checks] = await Promise.all([
+      this.octokit.paginate(this.octokit.repos.listCommitStatusesForRef, { ...r, ref: sha, per_page: 100 }),
       this.octokit.paginate(this.octokit.checks.listForRef, { ...r, ref: sha, filter: 'latest', per_page: 100 }),
     ]);
+    const latest = new Map<string, (typeof all)[number]>();
+    for (const s of all) if (!latest.has(s.context)) latest.set(s.context, s);
     // The merge gate waits on approvals, not on CI: counting it would defer every unapproved PR forever.
     // Advisory reviewers report as a status or a check but never gate a merge: a red one is a finding, not a CI failure.
-    const runs = checks.filter((c) => c.name !== CHECK_NAME && c.name !== GATE_NAME && !ADVISORY_CHECKS.has(c.name));
-    const statuses = combined.data.statuses.filter((s) => !ADVISORY_CHECKS.has(s.context));
-    if (!runs.length && !statuses.length) return 'none';
+    const runs = checks.filter((c) => c.name !== CHECK_NAME && c.name !== GATE_NAME && !advisory(c.name, c.app?.slug));
+    const statuses = [...latest.values()].filter((s) => !advisory(s.context, s.creator?.login));
+    if (!runs.length && !statuses.length) return { state: 'none' as const, failing: [] };
     // A check that has sat pending for a long time is stalled, not running: a blocked build step waits for a person.
     const cutoff = Date.now() - stalledAfterMs;
     const live = (since: string | null | undefined) => !since || Date.parse(since) > cutoff;
-    if (runs.some((c) => c.status !== 'completed' && live(c.started_at)) || statuses.some((s) => s.state === 'pending' && live(s.updated_at))) return 'pending';
-    if (runs.some((c) => ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(c.conclusion ?? '')) || statuses.some((s) => s.state === 'failure' || s.state === 'error')) return 'failure';
-    return 'success';
+    if (runs.some((c) => c.status !== 'completed' && live(c.started_at)) || statuses.some((s) => s.state === 'pending' && live(s.updated_at))) return { state: 'pending' as const, failing: [] };
+    const failing = [
+      ...runs.filter((c) => ['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure'].includes(c.conclusion ?? '')).map((c) => c.name),
+      ...statuses.filter((s) => s.state === 'failure' || s.state === 'error').map((s) => s.context),
+    ];
+    return { state: failing.length ? 'failure' as const : 'success' as const, failing };
   }
 
   async ownReviews(repo: string, number: number, headSha: string) {

@@ -54,7 +54,7 @@ class FakeGitHub implements GitHubPort {
   private nextCheckId = 500;
   constructor(meta: PullMeta, ciState: 'none' | 'pending' | 'success' | 'failure' = 'success') { this.meta = meta; this.ciState = ciState; }
   async pull() { return this.meta; }
-  async ci() { return this.ciState; }
+  async ci() { return { state: this.ciState, failing: this.ciState === 'failure' ? ['buildkite/demo'] : [] }; }
   async ownReviews() { return this.existing; }
   approversError: Error | null = null;
   async approvers(_r: string, _n: number, headSha: string) { if (this.approversError) throw this.approversError; return this.approversByHead.get(headSha) ?? []; }
@@ -581,6 +581,7 @@ test('with the poll off, a hold on failed CI tells the author to post the link a
     const outcome = await processJob(ctx, store.claim('t', 60, { perRepo: 1, global: 1 })!, 't');
     assert.equal(outcome.status, 'held');
     assert.match(outcome.reason ?? '', wanted);
+    assert.match(outcome.reason ?? '', /^CI failed at this head: buildkite\/demo\. /, 'the held reason names the failing check');
   }
 });
 

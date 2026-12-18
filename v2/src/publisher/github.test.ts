@@ -20,25 +20,40 @@ test('approvers: only the latest verdict on exactly the head counts', async () =
 
 test('ci: the merge gate check is never counted as CI', async () => {
   const octokit = {
-    repos: { getCombinedStatusForRef: async () => ({ data: { state: 'pending', statuses: [] } }) },
-    checks: { listForRef: {} },
-    paginate: async () => [{ name: 'Merge gate', status: 'in_progress', conclusion: null }, { name: 'build', status: 'completed', conclusion: 'success' }],
+    repos: { listCommitStatusesForRef: 'statuses' },
+    checks: { listForRef: 'checks' },
+    paginate: async (route: string) => route === 'checks' ? [{ name: 'Merge gate', status: 'in_progress', conclusion: null }, { name: 'build', status: 'completed', conclusion: 'success' }] : [],
   } as unknown as Octokit;
-  assert.equal(await new OctokitGitHub(octokit, null).ci('acme/demo', HEAD), 'success');
+  assert.equal((await new OctokitGitHub(octokit, null).ci('acme/demo', HEAD)).state, 'success');
 });
 
-test('ci: a red silent fleet review is advisory and never counts as CI', async () => {
-  const github = (statuses: Array<{ context: string; state: string; updated_at: string }>, runs: Array<Record<string, unknown>> = []) => new OctokitGitHub({
-    repos: { getCombinedStatusForRef: async () => ({ data: { state: 'failure', statuses } }) },
-    checks: { listForRef: {} },
-    paginate: async () => runs,
-  } as unknown as Octokit, null);
+// The raw status list, newest first, and the check runs: what ci() reads.
+const ciGitHub = (statuses: Array<Record<string, unknown>>, runs: Array<Record<string, unknown>> = []) => new OctokitGitHub({
+  repos: { listCommitStatusesForRef: 'statuses' },
+  checks: { listForRef: 'checks' },
+  paginate: async (route: string) => route === 'checks' ? runs : statuses,
+} as unknown as Octokit, null);
+
+test('ci: a red Fleet review is advisory and never counts as CI, whatever Fleet calls it', async () => {
+  const state = async (g: OctokitGitHub) => (await g.ci('acme/demo', HEAD)).state;
   const at = new Date().toISOString();
   const fleet = { context: 'silent fleet review', state: 'failure', updated_at: at };
-  assert.equal(await github([fleet]).ci('acme/demo', HEAD), 'none', 'alone it is no CI at all');
-  assert.equal(await github([fleet, { context: 'buildkite/demo', state: 'success', updated_at: at }]).ci('acme/demo', HEAD), 'success');
-  assert.equal(await github([fleet, { context: 'buildkite/demo', state: 'failure', updated_at: at }]).ci('acme/demo', HEAD), 'failure', 'a real failure still counts');
-  assert.equal(await github([], [{ name: 'silent fleet review', status: 'completed', conclusion: 'failure' }, { name: 'build', status: 'completed', conclusion: 'success' }]).ci('acme/demo', HEAD), 'success', 'also as a check run');
+  assert.equal(await state(ciGitHub([fleet])), 'none', 'alone it is no CI at all');
+  assert.equal(await state(ciGitHub([fleet, { context: 'buildkite/demo', state: 'success', updated_at: at }])), 'success');
+  assert.equal(await state(ciGitHub([fleet, { context: 'buildkite/demo', state: 'failure', updated_at: at }])), 'failure', 'a real failure still counts');
+  assert.equal(await state(ciGitHub([], [{ name: 'silent fleet review', status: 'completed', conclusion: 'failure' }, { name: 'build', status: 'completed', conclusion: 'success' }])), 'success', 'also as a check run');
+  const green = { context: 'buildkite/demo', state: 'success', updated_at: at, creator: { login: 'buildkite-limited-access[bot]' } };
+  assert.equal(await state(ciGitHub([{ context: 'Fleet Review', state: 'failure', updated_at: at, creator: { login: 'rokt-fleet[bot]' } }, green])), 'success', 'the name Fleet uses now');
+  assert.equal(await state(ciGitHub([{ context: 'Fleet Review', state: 'failure', updated_at: at }, green])), 'success', 'by name alone, with no creator');
+  assert.equal(await state(ciGitHub([{ context: 'Fleet Review v2', state: 'error', updated_at: at, creator: { login: 'rokt-fleet[bot]' } }, green])), 'success', 'renamed again: known by who posts it');
+  assert.equal(await state(ciGitHub([green], [{ name: 'Code health', status: 'completed', conclusion: 'failure', app: { slug: 'rokt-fleet' } }])), 'success', 'a check run known by its app');
+});
+
+test('ci: only the latest status per context counts, and a failure names the failing checks', async () => {
+  const at = new Date().toISOString();
+  const bk = (state: string) => ({ context: 'buildkite/demo', state, updated_at: at, creator: { login: 'buildkite-limited-access[bot]' } });
+  assert.deepEqual(await ciGitHub([bk('success'), bk('failure')]).ci('acme/demo', HEAD), { state: 'success', failing: [] }, 'a newer green replaces an older red');
+  assert.deepEqual(await ciGitHub([bk('failure'), bk('pending')], [{ name: 'lint', status: 'completed', conclusion: 'timed_out' }]).ci('acme/demo', HEAD), { state: 'failure', failing: ['lint', 'buildkite/demo'] });
 });
 
 test('postGate: a pass is a completed success; anything else stays in progress, never neutral', async () => {
@@ -63,19 +78,17 @@ test('changedPaths: renamed files count under both names, and a list at the cap 
 test('ci: a check pending for longer than the limit is stalled and holds nothing up; a recent one still does', async () => {
   const HOUR = 3_600_000;
   const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
-  const github = (statuses: Array<{ state: string; updated_at: string }>, runs: Array<Record<string, unknown>> = []) => new OctokitGitHub({
-    repos: { getCombinedStatusForRef: async () => ({ data: { state: 'pending', statuses } }) },
-    checks: { listForRef: {} },
-    paginate: async () => runs,
-  } as unknown as Octokit, null);
+  // Each status gets its own context: only the newest per context counts.
+  let n = 0;
+  const github = (statuses: Array<{ state: string; updated_at: string }>, runs: Array<Record<string, unknown>> = []) => ciGitHub(statuses.map((s) => ({ context: `ctx${n++}`, ...s })), runs);
   const green = { state: 'success', updated_at: ago(26 * HOUR) };
   const stuck = { state: 'pending', updated_at: ago(26 * HOUR) };
-  assert.equal(await github([green, stuck]).ci('acme/demo', HEAD, HOUR), 'success', 'a status pending for a day is stalled');
-  assert.equal(await github([green, stuck]).ci('acme/demo', HEAD), 'pending', 'without a limit it still waits');
-  assert.equal(await github([green, { state: 'pending', updated_at: ago(5 * 60_000) }]).ci('acme/demo', HEAD, HOUR), 'pending', 'a build that started five minutes ago is running');
-  assert.equal(await github([stuck, { state: 'failure', updated_at: ago(HOUR) }]).ci('acme/demo', HEAD, HOUR), 'failure', 'a failure still counts when the pending check is stalled');
-  assert.equal(await github([green], [{ name: 'build', status: 'in_progress', conclusion: null, started_at: ago(3 * HOUR) }]).ci('acme/demo', HEAD, HOUR), 'success', 'a check run stuck in progress is stalled too');
-  assert.equal(await github([green], [{ name: 'build', status: 'in_progress', conclusion: null, started_at: ago(60_000) }]).ci('acme/demo', HEAD, HOUR), 'pending');
+  assert.equal((await github([green, stuck]).ci('acme/demo', HEAD, HOUR)).state, 'success', 'a status pending for a day is stalled');
+  assert.equal((await github([green, stuck]).ci('acme/demo', HEAD)).state, 'pending', 'without a limit it still waits');
+  assert.equal((await github([green, { state: 'pending', updated_at: ago(5 * 60_000) }]).ci('acme/demo', HEAD, HOUR)).state, 'pending', 'a build that started five minutes ago is running');
+  assert.equal((await github([stuck, { state: 'failure', updated_at: ago(HOUR) }]).ci('acme/demo', HEAD, HOUR)).state, 'failure', 'a failure still counts when the pending check is stalled');
+  assert.equal((await github([green], [{ name: 'build', status: 'in_progress', conclusion: null, started_at: ago(3 * HOUR) }]).ci('acme/demo', HEAD, HOUR)).state, 'success', 'a check run stuck in progress is stalled too');
+  assert.equal((await github([green], [{ name: 'build', status: 'in_progress', conclusion: null, started_at: ago(60_000) }]).ci('acme/demo', HEAD, HOUR)).state, 'pending');
 });
 
 test("olderApprovals: a person's later comment keeps their approval; Falcon's later comment ends Falcon's", async () => {
